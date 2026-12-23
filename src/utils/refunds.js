@@ -41,7 +41,8 @@ export async function rollbackPreorderCount(client, orderId) {
     `SELECT oi.quantity, pv.product_id
      FROM order_items oi
      JOIN product_variants pv ON pv.id = oi.variant_id
-     WHERE oi.order_id = $1 AND oi.is_preorder = true`,
+     WHERE oi.order_id = $1 AND oi.is_preorder = true
+     ORDER BY pv.product_id`,
     [orderId]
   );
   for (const r of rows) {
@@ -100,17 +101,18 @@ export async function returnPointsRedeemed(client, order) {
   return r.points;
 }
 
-// The history note an order gets when the expiry job (utils/orderExpiry.js)
+// The history note an order gets when the expiry job (jobs/orderExpiry.js)
 // releases it; a payment that arrives afterwards looks for it.
 export const EXPIRED_NOTE = 'Not paid within 2 hours: stock, store credit and coupon released';
 
 // Gives back what placing an unpaid order took: its stock, any pre-order
 // places, the store credit and loyalty points spent, and the coupon use. The
 // caller has the order locked and has just moved it to cancelled, so this
-// runs once per order however many times cancel is clicked.
+// runs once per order however many times cancel is clicked. Items go back in
+// one fixed order, so orders released side by side can't block each other.
 export async function releaseUnpaidOrder(client, order) {
   const { rows: items } = await client.query(
-    'SELECT variant_id, quantity, is_preorder FROM order_items WHERE order_id = $1',
+    'SELECT variant_id, quantity, is_preorder FROM order_items WHERE order_id = $1 ORDER BY variant_id',
     [order.id]
   );
   for (const item of items) {

@@ -3,8 +3,10 @@ import { body, validationResult } from 'express-validator';
 import { query, tx } from '../db/index.js';
 import { asyncHandler, badRequest, notFound } from '../utils/helpers.js';
 import { optionalAuth, viewAsMiddleware, rejectViewAsWrites } from '../middleware/auth.js';
+import { releaseOverdueOrders } from '../middleware/releaseOverdue.js';
 
 const router = express.Router();
+router.use(releaseOverdueOrders);
 
 // Resolve a cart from req.user or session_id (header X-Session-Id)
 async function resolveCart(req, create = false) {

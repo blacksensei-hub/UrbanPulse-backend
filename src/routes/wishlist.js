@@ -2,10 +2,12 @@ import express from 'express';
 import { query } from '../db/index.js';
 import { asyncHandler, notFound, badRequest } from '../utils/helpers.js';
 import { requireAuth, viewAsMiddleware, rejectViewAsWrites } from '../middleware/auth.js';
+import { releaseOverdueOrders } from '../middleware/releaseOverdue.js';
 import { requireFeature } from '../utils/settingsCache.js';
 
 const router = express.Router();
 router.use(requireFeature('feature_wishlist'));
+router.use(releaseOverdueOrders);
 
 // GET /api/wishlist
 router.get('/', requireAuth, viewAsMiddleware, asyncHandler(async (req, res) => {

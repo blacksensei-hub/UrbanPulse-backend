@@ -1,7 +1,10 @@
 // Releases Paystack orders left unpaid for 2 hours. Placing an order takes its
-// stock, store credit and coupon use straight away, and a payment that's
-// abandoned would otherwise hold them forever. Run every 15 minutes by the
-// scheduled-jobs workflow through POST /api/cron/expire-orders.
+// stock, store credit, points and coupon use straight away, and a payment
+// that's abandoned would otherwise hold them forever.
+//
+// Shoppers keep it going: middleware/releaseOverdue.js runs it before anything
+// that shows or sells stock. Vercel also runs it once a day (routes/cron.js),
+// for days when nobody visits.
 //
 // Before releasing an order it asks Paystack about the latest payment: one
 // that succeeded is confirmed instead (a missed webhook), one still in
@@ -15,59 +18,98 @@ import { lockOrder, releaseUnpaidOrder, EXPIRED_NOTE } from '../utils/refunds.js
 import { logger } from '../utils/logger.js';
 
 export const EXPIRY_MINUTES = 120;
+const PAID_OR_REFUNDED = ['paid', 'refunded', 'refunding'];
 const STILL_PAYING = new Set(['ongoing', 'pending', 'processing', 'queued']);
-const OPEN_PAYMENT = "payment_status NOT IN ('paid', 'refunded', 'refunding')";
-const OPEN_ORDER = "status NOT IN ('cancelled', 'refunded')";
+// A mobile money prompt lasts 3 minutes, so a payment still "ongoing" a day
+// after the order isn't going to finish, and stops holding the stock. If it
+// somehow does, it's handled like any other payment that arrives late.
+const STILL_PAYING_HOURS = 24;
+// Orders settled side by side: each takes a call to Paystack and one of the
+// database pool's 20 connections.
+export const AT_ONCE = 5;
+const LOCK_NOT_AVAILABLE = '55P03';
 
 // What Paystack says about a reference: its transaction, 'not-found' when the
 // payment page was never used, or null when Paystack couldn't be asked.
-async function paystackStatus(reference) {
+async function paystackStatus(reference, timeoutMs) {
   try {
-    return await verifyTransaction(reference);
+    return await verifyTransaction(reference, { timeoutMs });
   } catch (err) {
     return /not found/i.test(err.message) ? 'not-found' : null;
   }
 }
 
-// At most 20 orders a run: each costs a call to Paystack, and a serverless
-// function has seconds, not minutes. Every 15 minutes that's 80 an hour, and
-// each order is its own transaction, so a run cut short leaves nothing half done.
-export async function runOrderExpiryJob({ olderThanMinutes = EXPIRY_MINUTES, limit = 20 } = {}) {
-  const { rows } = await query(
-    `SELECT id, paystack_reference FROM orders
-      WHERE payment_method = 'paystack' AND ${OPEN_PAYMENT} AND ${OPEN_ORDER}
-        AND created_at < LOCALTIMESTAMP - make_interval(mins => $1)
-      ORDER BY created_at LIMIT $2`,
-    [olderThanMinutes, limit]
-  );
-
-  const result = { checked: rows.length, expired: 0, confirmed: 0, stillPaying: 0, unchecked: 0 };
-  for (const candidate of rows) {
-    if (candidate.paystack_reference) {
-      const charge = await paystackStatus(candidate.paystack_reference);
-      if (charge === null) { result.unchecked += 1; continue; }
-      if (charge.status === 'success') {
-        if (await confirmPayment(candidate.paystack_reference, charge)) result.confirmed += 1;
-        continue;
-      }
-      if (STILL_PAYING.has(charge.status)) { result.stillPaying += 1; continue; }
-    }
-
-    const expired = await tx(async (c) => {
-      const order = await lockOrder(c, candidate.id);
-      // Checked again under the lock: a payment may have landed meanwhile.
-      if (!order || ['paid', 'refunded', 'refunding'].includes(order.payment_status)
-          || ['cancelled', 'refunded'].includes(order.status)) return false;
+// Cancels the order and gives back what it took, unless a payment or an admin
+// got to it first. Checkouts come first too: if one is holding a row this
+// needs, it gives up after half a second and the order waits for the next run.
+async function release(orderId) {
+  try {
+    return await tx(async (c) => {
+      await c.query("SET LOCAL lock_timeout = '500ms'");
+      const order = await lockOrder(c, orderId);
+      if (order?.status !== 'pending' || PAID_OR_REFUNDED.includes(order.payment_status)) return 'unchanged';
       await c.query(`UPDATE orders SET status = 'cancelled' WHERE id = $1`, [order.id]);
       await c.query(
         'INSERT INTO order_status_history (order_id, status, note) VALUES ($1, $2, $3)',
         [order.id, 'cancelled', EXPIRED_NOTE]
       );
       await releaseUnpaidOrder(c, order);
-      return true;
+      return 'expired';
     });
-    if (expired) result.expired += 1;
+  } catch (err) {
+    if (err.code === LOCK_NOT_AVAILABLE) return 'busy';
+    throw err;
   }
-  if (rows.length) logger.info(result, 'orderExpiryJob');
+}
+
+// Settles one overdue order and says what became of it. Paystack is asked
+// first, with no database lock held.
+async function settle({ id, paystack_reference: reference, given_up: givenUp }, paystackTimeoutMs) {
+  if (reference) {
+    const charge = await paystackStatus(reference, paystackTimeoutMs);
+    if (charge === null) return 'unchecked';
+    if (charge.status === 'success') {
+      return (await confirmPayment(reference, charge)) ? 'confirmed' : 'unchanged';
+    }
+    if (STILL_PAYING.has(charge.status) && !givenUp) return 'stillPaying';
+  }
+  return release(id);
+}
+
+// Only orders still waiting for payment ('pending'): one the shop has moved on
+// by hand, say because the customer paid another way, is the shop's to cancel.
+// Taken at random, so the same few orders that can't be settled yet never keep
+// the others waiting. Each order is its own transaction, so a run cut short
+// leaves nothing half done.
+export async function runOrderExpiryJob({ limit = 100, paystackTimeoutMs = 10_000 } = {}) {
+  const { rows } = await query(
+    `SELECT id, paystack_reference,
+            created_at < LOCALTIMESTAMP - make_interval(hours => $1) AS given_up
+       FROM orders
+      WHERE status = 'pending' AND payment_method = 'paystack' AND payment_status <> ALL($2)
+        AND created_at < LOCALTIMESTAMP - make_interval(mins => $3)
+      ORDER BY random() LIMIT $4`,
+    [STILL_PAYING_HOURS, PAID_OR_REFUNDED, EXPIRY_MINUTES, limit]
+  );
+
+  const result = { checked: rows.length, expired: 0, confirmed: 0, stillPaying: 0, unchecked: 0, busy: 0 };
+  let failure = null;
+  for (let i = 0; i < rows.length; i += AT_ONCE) {
+    const outcomes = await Promise.allSettled(
+      rows.slice(i, i + AT_ONCE).map((order) => settle(order, paystackTimeoutMs))
+    );
+    for (const { value, reason } of outcomes) {
+      if (reason) failure ??= reason;
+      else if (value in result) result[value] += 1;
+    }
+    // Not one of them could be checked: Paystack is down, so leave the rest.
+    if (outcomes.every(({ value }) => value === 'unchecked')) {
+      result.unchecked += rows.length - i - outcomes.length;
+      break;
+    }
+  }
+  if (rows.length) logger.info('Order expiry', result);
+  // One order failing doesn't stop the others, but the run still fails.
+  if (failure) throw failure;
   return result;
 }

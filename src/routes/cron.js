@@ -1,8 +1,14 @@
-// Scheduled jobs, run by calling these endpoints on a timetable. On Vercel the
-// API isn't a long-running process, so node-cron (jobs/index.js) never fires
-// there; the scheduled-jobs GitHub workflow calls these instead. Every call
-// must carry `Authorization: Bearer <CRON_SECRET>`; without CRON_SECRET set on
-// the server, they all refuse.
+// Scheduled jobs, run by calling these endpoints. On Vercel the API isn't a
+// long-running process, so node-cron (jobs/index.js) never fires there.
+// Instead Vercel's Cron Jobs call these with GET, once a day each, at the
+// times in vercel.json (UTC, which is Ghana time). The free plan allows no
+// more than once a day, and starts a job at any minute within its hour. The
+// scheduled-jobs GitHub workflow calls them with POST, for a run by hand.
+//
+// Every call must carry `Authorization: Bearer <CRON_SECRET>`, which Vercel
+// adds by itself; without CRON_SECRET set on the server, they all refuse.
+// Vercel can miss a run or deliver one twice, so every job picks up whatever
+// is waiting, and doing it again changes nothing.
 import crypto from 'crypto';
 import express from 'express';
 import { asyncHandler } from '../utils/helpers.js';
@@ -23,19 +29,19 @@ router.use((req, res, next) => {
   next();
 });
 
-router.post('/expire-orders', asyncHandler(async (_req, res) => {
-  res.json(await runOrderExpiryJob());
-}));
+function job(path, run) {
+  const handler = asyncHandler(async (_req, res) => { res.json(await run()); });
+  router.route(path).get(handler).post(handler);
+}
+
+// For days when nobody visits: while people shop, overdue orders are released
+// as they do (middleware/releaseOverdue.js).
+job('/expire-orders', () => runOrderExpiryJob());
 
 // These two keep the switches they had under node-cron.
-router.post('/abandoned-cart', asyncHandler(async (_req, res) => {
-  if (process.env.ENABLE_CART_RECOVERY !== 'true') return res.json({ skipped: 'ENABLE_CART_RECOVERY is off' });
-  res.json(await runAbandonedCartJob());
-}));
-
-router.post('/loyalty-expire', asyncHandler(async (_req, res) => {
-  if (process.env.ENABLE_LOYALTY_EXPIRY !== 'true') return res.json({ skipped: 'ENABLE_LOYALTY_EXPIRY is off' });
-  res.json(await runLoyaltyExpireJob());
-}));
+job('/abandoned-cart', () => (process.env.ENABLE_CART_RECOVERY === 'true'
+  ? runAbandonedCartJob() : { skipped: 'ENABLE_CART_RECOVERY is off' }));
+job('/loyalty-expire', () => (process.env.ENABLE_LOYALTY_EXPIRY === 'true'
+  ? runLoyaltyExpireJob() : { skipped: 'ENABLE_LOYALTY_EXPIRY is off' }));
 
 export default router;

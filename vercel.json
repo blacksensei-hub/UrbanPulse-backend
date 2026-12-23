@@ -1,0 +1,7 @@
+{
+  "crons": [
+    { "path": "/api/cron/loyalty-expire", "schedule": "0 3 * * *" },
+    { "path": "/api/cron/expire-orders", "schedule": "0 5 * * *" },
+    { "path": "/api/cron/abandoned-cart", "schedule": "0 10 * * *" }
+  ]
+}
