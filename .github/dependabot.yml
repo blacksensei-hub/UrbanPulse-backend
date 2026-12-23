@@ -1,0 +1,28 @@
+# One pull request a month with the small updates, so security fixes don't pile up.
+# A release has to be a week old first, because hijacked packages are usually
+# caught within days. Security fixes skip the wait. Major versions are left to a
+# person.
+version: 2
+updates:
+  - package-ecosystem: npm
+    directory: /
+    schedule:
+      interval: monthly
+    cooldown:
+      default-days: 7
+    groups:
+      small-updates:
+        update-types: [minor, patch]
+      security:
+        applies-to: security-updates
+        patterns: ['*']
+    ignore:
+      - dependency-name: '*'
+        update-types: ['version-update:semver-major']
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    groups:
+      actions:
+        patterns: ['*']
