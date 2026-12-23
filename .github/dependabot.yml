@@ -1,28 +1,14 @@
-# One pull request a month with the small updates, so security fixes don't pile up.
-# A release has to be a week old first, because hijacked packages are usually
-# caught within days. Security fixes skip the wait. Major versions are left to a
-# person.
+# Dependabot opens a pull request only when a package here has a known security
+# problem, with the fixes for one app grouped together. Ordinary updates are done
+# by hand now and then, because each one needs testing.
 version: 2
 updates:
   - package-ecosystem: npm
     directory: /
     schedule:
       interval: monthly
-    cooldown:
-      default-days: 7
+    open-pull-requests-limit: 0 # ordinary updates; security fixes have their own limit
     groups:
-      small-updates:
-        update-types: [minor, patch]
       security:
         applies-to: security-updates
-        patterns: ['*']
-    ignore:
-      - dependency-name: '*'
-        update-types: ['version-update:semver-major']
-  - package-ecosystem: github-actions
-    directory: /
-    schedule:
-      interval: monthly
-    groups:
-      actions:
         patterns: ['*']

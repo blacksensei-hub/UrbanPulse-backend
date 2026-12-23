@@ -108,3 +108,20 @@ test('a __proto__ header is just a column', { skip }, async () => {
   assert.equal((await productBySlug('proto-check')).name, 'Proto Check');
   assert.equal({}.anything, undefined);
 });
+
+// The upload limits, through the real route and the real multer.
+test('a file over the 10 MB limit is refused, with the reason', { skip }, async () => {
+  const res = await importCsv('x'.repeat(10 * 1024 * 1024 + 1));
+  assert.equal(res.status, 400);
+  assert.equal(res.body.error, 'File too large');
+});
+
+test("an upload cut off halfway is an error, and the next one still works", { skip }, async () => {
+  const cut = await fetch(`${base}/api/admin/products/import`, {
+    method: 'POST',
+    headers: { authorization: `Bearer ${adminToken}`, 'content-type': 'multipart/form-data; boundary=x' },
+    body: '--x\r\nContent-Disposition: form-data; name="file"; filename="products.csv"\r\n\r\nslug,name',
+  });
+  assert.ok(cut.status >= 400, `answered ${cut.status}`);
+  assert.equal((await importCsv('slug,name,price\nafter-cut,After Cut,10\n')).status, 200);
+});
