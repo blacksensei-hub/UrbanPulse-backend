@@ -1,11 +1,12 @@
 import express from 'express';
 import { body, validationResult } from 'express-validator';
 import { query } from '../db/index.js';
-import { asyncHandler, badRequest, notFound } from '../utils/helpers.js';
+import { asyncHandler, badRequest } from '../utils/helpers.js';
 import { optionalAuth } from '../middleware/auth.js';
 import { verifyTransaction } from '../utils/paystackHelper.js';
 import { requireFeature } from '../utils/settingsCache.js';
-import { confirmPayment, startPayment } from '../utils/payments.js';
+import { confirmPayment, orderJustPaid, startPayment } from '../utils/payments.js';
+import { openOrder, rememberOrder } from '../utils/orderAccess.js';
 
 const router = express.Router();
 
@@ -33,12 +34,9 @@ router.post(
     if (!errors.isEmpty()) throw badRequest('Validation', errors.array());
 
     const { order_id, payment_method } = req.body;
-    const { rows } = await query('SELECT * FROM orders WHERE id = $1', [order_id]);
-    const order = rows[0];
-    // A signed-in customer's order is theirs alone to pay: starting a payment
-    // gives the order a new reference. (Guest orders have no owner to check;
-    // a payment is still matched to its order by id, see utils/payments.js.)
-    if (!order || (order.user_id && order.user_id !== req.user?.id)) throw notFound("We couldn't find that order.");
+    // Only the buyer pays from here, since starting a payment gives the order a
+    // new reference. (An admin emails the customer a payment link instead.)
+    const order = await openOrder(req, order_id, { buyerOnly: true });
     if (order.payment_method === 'cod') throw badRequest('COD orders do not need a Paystack session');
     if (order.payment_status === 'paid') throw badRequest('Already paid');
     // An order left unpaid for 2 hours is released (jobs/orderExpiry.js), and
@@ -67,8 +65,16 @@ router.post(
 // webhook would (history, points, email, SMS, referral), so whichever comes
 // first does it all and the other does nothing.
 router.get('/verify/:reference', asyncHandler(async (req, res) => {
-  const data = await verifyTransaction(req.params.reference);
-  if (data?.status === 'success') await confirmPayment(req.params.reference, data);
+  const { reference } = req.params;
+  const data = await verifyTransaction(reference);
+  if (data?.status === 'success') {
+    await confirmPayment(reference, data);
+    // The thank-you page opens in whichever browser Paystack sends the customer
+    // back to. That may not be the one they ordered in, and an order an admin
+    // placed for them wasn't ordered in a browser of theirs at all.
+    const order = await orderJustPaid(reference, data);
+    if (order) rememberOrder(req, res, order);
+  }
   res.json({ status: data?.status, reference: data?.reference });
 }));
 

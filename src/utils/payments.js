@@ -90,6 +90,22 @@ async function orderForCharge(c, reference, charge) {
   return order && referenceIsFor(order, reference) ? order : null;
 }
 
+// How long after paying a customer can take to get back from Paystack.
+const BACK_WITHIN_MS = 30 * 60 * 1000;
+
+/**
+ * The order `charge` paid for in full within the last half hour, or null.
+ * Whoever brings its reference back that soon is the customer who paid. Later,
+ * the reference isn't enough: it's the order number, which is also in the
+ * order's emails and on its receipt.
+ */
+export async function orderJustPaid(reference, charge) {
+  const paidAt = Date.parse(charge?.paid_at);
+  if (!(Date.now() - paidAt < BACK_WITHIN_MS)) return null; // or Paystack gave no time
+  const order = await tx((c) => orderForCharge(c, reference, charge));
+  return order && chargeCovers(order, charge) ? order : null;
+}
+
 /**
  * Marks the order paid if `charge` (Paystack's transaction data) is a
  * successful payment of its full total. Returns the order when this call

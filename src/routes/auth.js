@@ -13,6 +13,7 @@ import { sendEmail, emailTemplates } from '../utils/email.js';
 import { generateReferralCode } from '../utils/referral.js';
 import { logAdminAction } from '../utils/adminLog.js';
 import { verifyGoogleIdToken } from '../utils/googleAuth.js';
+import { ORDERS_COOKIE } from '../utils/orderAccess.js';
 import { logger } from '../utils/logger.js';
 
 const router = express.Router();
@@ -619,7 +620,7 @@ router.post('/logout', asyncHandler(async (req, res) => {
       [hash]
     );
   }
-  res.clearCookie('accessToken', COOKIE_OPTS).clearCookie('refreshToken', COOKIE_OPTS).json({ ok: true });
+  res.clearCookie('accessToken', COOKIE_OPTS).clearCookie('refreshToken', COOKIE_OPTS).clearCookie(ORDERS_COOKIE, COOKIE_OPTS).json({ ok: true });
 }));
 
 // ── GET /api/auth/me ──────────────────────────────────────────────────────────
@@ -1016,7 +1017,8 @@ router.post('/me/delete-account', requireAuth, ...rejectViewAsWrites, asyncHandl
   sendEmail({ to: originalEmail, ...emailTemplates.accountDeleted(u.name) })
     .catch((err) => logger.error('Account-deleted email failed', { userId: req.user.id, err: err.message }));
 
-  res.clearCookie('accessToken', COOKIE_OPTS).clearCookie('refreshToken', COOKIE_OPTS).json({ ok: true, message: 'Account deleted.' });
+  res.clearCookie('accessToken', COOKIE_OPTS).clearCookie('refreshToken', COOKIE_OPTS).clearCookie(ORDERS_COOKIE, COOKIE_OPTS)
+    .json({ ok: true, message: 'Account deleted.' });
 }));
 
 // ── GET /api/auth/me/privacy-events ───────────────────────────────────────────

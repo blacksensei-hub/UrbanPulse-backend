@@ -15,6 +15,9 @@ const SECRET = 'sk_test_local_only';
 const CRON = 'cron-secret-for-tests';
 const SMS_URL = 'https://sms.example.test/send';
 
+// The cookies a response sets, as the next request sends them back.
+export const cookiesFrom = (res) => res.headers.getSetCookie().map((line) => line.split(';')[0]).join('; ');
+
 export const address = { name: 'Ama Mensah', line1: '12 Oxford St', city: 'Accra', state: 'Greater Accra', phone: '0244000000' };
 
 export async function openStore(name) {
@@ -26,6 +29,7 @@ export async function openStore(name) {
     NODE_ENV: 'test',
     LOG_LEVEL: 'error',
     JWT_SECRET: 'test-only-jwt-secret',
+    JWT_REFRESH_SECRET: 'test-only-refresh-secret',
     PAYSTACK_SECRET_KEY: SECRET,
     CRON_SECRET: CRON,
     SMTP_HOST: '127.0.0.1',
@@ -37,7 +41,7 @@ export async function openStore(name) {
     FRONTEND_URL: 'http://localhost:5173',
   });
 
-  const paystack = { links: [], refuseLink: null };
+  const paystack = { links: [], refuseLink: null, charges: new Map() };
   const sms = { sent: [] };
   const realFetch = globalThis.fetch;
   globalThis.fetch = async (url, options = {}) => {
@@ -48,9 +52,10 @@ export async function openStore(name) {
       paystack.links.push(body);
       return Response.json({ status: true, data: { authorization_url: `https://checkout.paystack.test/${body.reference}`, access_code: 'ac', reference: body.reference } });
     }
-    // Nobody has paid on any of these pages yet.
+    // Pages nobody has paid on (see payOnPaystack) are "abandoned".
     if (u.startsWith('https://api.paystack.co/transaction/verify/')) {
-      return Response.json({ status: true, data: { status: 'abandoned', reference: decodeURIComponent(u.split('/').pop()) } });
+      const reference = decodeURIComponent(u.split('/').pop());
+      return Response.json({ status: true, data: paystack.charges.get(reference) ?? { status: 'abandoned', reference } });
     }
     if (u === SMS_URL) {
       const { recipients, message } = JSON.parse(options.body);
@@ -76,6 +81,8 @@ export async function openStore(name) {
   app.use('/api/webhooks', express.raw({ type: 'application/json' }), (await import('../../src/routes/webhooks.js')).default);
   app.use(express.json());
   app.use('/api/orders', (await import('../../src/routes/orders.js')).default);
+  app.use('/api/checkout', (await import('../../src/routes/checkout.js')).default);
+  app.use('/api/returns', (await import('../../src/routes/returns.js')).default);
   app.use('/api/auth', (await import('../../src/routes/auth.js')).default);
   app.use('/api/admin', (await import('../../src/routes/admin.js')).default);
   app.use('/api/cron', (await import('../../src/routes/cron.js')).default);
@@ -90,7 +97,30 @@ export async function openStore(name) {
       headers: { 'content-type': 'application/json', ...(token ? { authorization: `Bearer ${token}` } : {}), ...headers },
       body: body && JSON.stringify(body),
     });
-    return { status: res.status, body: await res.json() };
+    const json = res.headers.get('content-type')?.includes('json');
+    return { status: res.status, body: json ? await res.json() : Buffer.from(await res.arrayBuffer()), setCookies: res.headers.getSetCookie() };
+  }
+
+  // Somebody's browser: it keeps the cookies the store sets and sends them
+  // back. `accessToken` is the one that signs it in. `received` is every
+  // Set-Cookie line it was sent.
+  function browser(cookies = {}) {
+    const jar = { ...cookies };
+    const received = [];
+    return {
+      jar, received,
+      async call(method, path, { headers, ...options } = {}) {
+        const cookie = Object.entries(jar).map(([name, value]) => `${name}=${value}`).join('; ');
+        const res = await call(method, path, { ...options, headers: { ...headers, ...(cookie && { cookie }) } });
+        received.push(...res.setCookies);
+        for (const line of res.setCookies) {
+          const [, name, value] = line.match(/^([^=]+)=([^;]*)/);
+          if (value) jar[name] = value;
+          else delete jar[name];
+        }
+        return res;
+      },
+    };
   }
 
   const one = async (sql, params) => (await db.query(sql, params)).rows[0];
@@ -127,13 +157,13 @@ export async function openStore(name) {
 
   // An order placed on the site, by a customer or (without `user`) a guest.
   // `phone` is its own number, so texts can be told apart.
-  async function placeOrder({ variantId, qty = 2, user, ...body }) {
+  async function placeOrder({ variantId, qty = 2, user, browser: shopper = browser(), ...body }) {
     seq += 1;
     const session = `admin-session-${seq}-${process.pid}`;
     const phone = `02440${String(seq).padStart(5, '0')}`;
     const cart = await one('INSERT INTO carts (session_id, user_id) VALUES ($1, $2) RETURNING id', [user ? null : session, user?.id ?? null]);
     await db.query('INSERT INTO cart_items (cart_id, variant_id, quantity) VALUES ($1, $2, $3)', [cart.id, variantId, qty]);
-    const res = await call('POST', '/api/orders', {
+    const res = await shopper.call('POST', '/api/orders', {
       token: user?.token,
       headers: user ? {} : { 'x-session-id': session },
       body: { email: user?.email ?? `guest${seq}@example.test`, payment_method: 'cod', shipping_address: { ...address, phone }, ...body },
@@ -142,14 +172,21 @@ export async function openStore(name) {
     return { ...res.body, phone };
   }
 
-  // Paystack reports the order's payment as made, and its webhook arrives.
+  // The customer pays in full on the order's latest payment page, unless
+  // `charge` says otherwise. Paystack knows; the store hasn't heard yet.
+  async function payOnPaystack(order, charge = {}) {
+    const { paystack_reference: latest } = await orderRow(order.id);
+    const paid = {
+      reference: latest ?? order.order_number, status: 'success', currency: 'GHS', amount: Math.round(Number(order.total) * 100),
+      paid_at: new Date().toISOString(), metadata: { order_id: order.id }, ...charge,
+    };
+    paystack.charges.set(paid.reference, paid);
+    return paid;
+  }
+
+  // The same, and Paystack's webhook arrives.
   async function pay(order) {
-    const { paystack_reference: ref } = await orderRow(order.id);
-    const reference = ref ?? order.order_number;
-    const raw = JSON.stringify({
-      event: 'charge.success',
-      data: { reference, status: 'success', currency: 'GHS', amount: Math.round(Number(order.total) * 100), metadata: { order_id: order.id } },
-    });
+    const raw = JSON.stringify({ event: 'charge.success', data: await payOnPaystack(order) });
     const res = await fetch(`${base}/api/webhooks/paystack`, {
       method: 'POST',
       headers: { 'content-type': 'application/json', 'x-paystack-signature': crypto.createHmac('sha512', SECRET).update(raw).digest('hex') },
@@ -183,15 +220,15 @@ export async function openStore(name) {
   }
 
   return {
-    db, one, call, admin, adminId, mail, sms, paystack,
-    product, customer, coupon, placeOrder, pay, paidOrder, makeOverdue, runExpiry,
+    db, one, call, browser, admin, adminId, adminToken, mail, sms, paystack,
+    product, customer, coupon, placeOrder, payOnPaystack, pay, paidOrder, makeOverdue, runExpiry,
     orderRow, lines, history, edits, stockOf, preorders, balances,
 
     // Before each test: nothing sent yet, and the store's usual prices.
     async fresh(settings = {}) {
       mail.reset();
       sms.sent.length = 0;
-      Object.assign(paystack, { links: [], refuseLink: null });
+      Object.assign(paystack, { links: [], refuseLink: null, charges: new Map() });
       for (const ip of ['127.0.0.1', '::ffff:127.0.0.1']) await adminLimiter.resetKey(ip);
       await db.query('DELETE FROM site_settings');
       for (const [key, value] of Object.entries({ tax_rate_percent: 12.5, shipping_standard_ghs: 30, free_shipping_threshold_ghs: 1000, ...settings })) {
