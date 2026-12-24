@@ -120,7 +120,7 @@ const oneAtATime = (c, what) => c.query('SELECT pg_advisory_xact_lock(hashtextex
 // new password, starts the count again.
 //
 // An email can mean more than one account (utils/emailAddress.js). Each has its
-// own count, and a wrong password counts for all of them.
+// own count, and a wrong password counts for each one it was compared with.
 //
 // An email without an account gets the same answers. Its tries are logged with a
 // fingerprint of it, which can't be turned back into the email.
@@ -420,14 +420,18 @@ router.post(
 
     // Some customers have two accounts, from when the spelling of an address
     // made a difference. The password says which one they mean.
+    const usable = accounts.filter((account) => account.password_hash && !account.is_blocked);
     let user;
-    for (const account of accounts) {
-      if (account.password_hash && !account.is_blocked && await bcrypt.compare(password, account.password_hash)) {
+    for (const account of usable) {
+      if (await bcrypt.compare(password, account.password_hash)) {
         user = account;
         break;
       }
     }
-    await limitSignIn(user ? [user.id] : ids, email, Boolean(user), req);
+    // No password is compared with a blocked account. When there's no other, the
+    // try is logged on it all the same.
+    const tried = usable.length ? usable : accounts;
+    await limitSignIn((user ? [user] : tried).map((account) => account.id), email, Boolean(user), req);
     if (!user) throw unauthorized('Wrong email or password.');
 
     await query('UPDATE users SET last_login = NOW() WHERE id = $1', [user.id]);

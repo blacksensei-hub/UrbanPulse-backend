@@ -293,6 +293,18 @@ describe('wrong passwords at sign-in', { skip }, () => {
     assert.deepEqual(answers, [401, 429, 429, 429, 429], "the first one's fifth, and then it waits");
     assert.equal((await signIn(browser, other, NEW_PASSWORD)).status, 429, 'five for the other one too');
   });
+
+  test('next to an account with a password, one that is blocked or only uses Google has no part in it', async () => {
+    const blocked = await account('Next-To-It');
+    await store.db.query('UPDATE users SET is_blocked = true WHERE id = $1', [blocked.id]);
+    await account('NEXT-TO-IT', { password: null });
+    const owner = await account('next-to-it');
+    const browser = elsewhere();
+    for (let round = 1; round <= 2; round += 1) {
+      for (let wrong = 1; wrong <= 4; wrong += 1) assert.equal((await guess(browser, owner)).status, 401);
+      assert.equal((await signIn(browser, owner)).status, 200);
+    }
+  });
 });
 
 describe('how much one address can ask', { skip }, () => {
@@ -734,6 +746,8 @@ describe('without two-step sign-in', { skip }, () => {
     const [blocked, onlyGoogle] = [await account('blocked'), await account('no-password', { password: null })];
     await store.db.query('UPDATE users SET is_blocked = true WHERE id = $1', [blocked.id]);
     assert.equal((await signIn(store.browser(), blocked)).status, 401);
+    const { rows: logged } = await store.db.query('SELECT reason FROM login_events WHERE user_id = $1 AND NOT success', [blocked.id]);
+    assert.deepEqual(logged, [{ reason: 'password_bad' }]);
     const { status, body } = await signIn(store.browser(), onlyGoogle);
     assert.equal(status, 400);
     assert.match(body.message, /^This account uses Google sign-in/);
