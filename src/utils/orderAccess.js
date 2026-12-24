@@ -4,7 +4,8 @@
 // A guest has no account to check, so the browser they order in keeps a signed
 // list of its orders, in a cookie page scripts can't read. An order in an
 // account goes on the list too, but only for 2 hours: that covers a sign-in
-// that lapses while its customer is away paying on Paystack.
+// that ends while its customer is away paying on Paystack, and customers who
+// pay in a browser they aren't signed in on.
 //
 // "Token" in the cookie's name keeps it out of error reports (sentryScrub.js).
 
@@ -53,8 +54,8 @@ function isBuyer(req, order) {
 export async function openOrder(req, id, { buyerOnly = false } = {}) {
   const { rows: [order] } = await query('SELECT * FROM orders WHERE id = $1', [/^\d{1,9}$/.test(id) ? id : null]);
   if (order && (isBuyer(req, order) || (req.user?.role === 'admin' && !buyerOnly))) return order;
-  // A sign-in whose 15-minute token has run out: on a 401 the shop renews it
-  // and asks again.
+  // Somebody whose sign-in has ended. The order may be theirs, so they're told
+  // that, whichever one they ask for.
   if (!req.user && req.cookies?.refreshToken) throw unauthorized('Please sign in');
   throw notFound("We couldn't find that order.");
 }

@@ -235,7 +235,7 @@ describe('coming back from Paystack', { skip }, () => {
 });
 
 describe('a sign-in that lapses', { skip }, () => {
-  test('while paying still shows the thank-you page, and after that is renewed before the order opens', async () => {
+  test('still opens the customer\'s own orders, however long they were away', async () => {
     const { browser, user } = await signUp();
     const order = await placeOrder({ user, browser });
     assert.equal(order.user_id, user.id);
@@ -244,16 +244,25 @@ describe('a sign-in that lapses', { skip }, () => {
     delete browser.jar.accessToken;
     await later(100, async () => assert.equal((await open(browser, order)).status, 200));
 
-    // Once the thank-you page is long past, the shop is asked to renew the
-    // sign-in first, whichever order is asked for.
+    // Also once the thank-you page is long past.
+    const elsewhere = await placeOrder();
+    delete browser.jar.accessToken;
     await later(DAY, async () => {
-      const elsewhere = await placeOrder();
+      assert.equal((await open(browser, order)).status, 200);
+      assert.deepEqual(answer(await open(browser, elsewhere)), NOT_FOUND);
+    });
+  });
+
+  test('and has ended is asked for again, whichever order they want to see', async () => {
+    const { browser, user } = await signUp();
+    const order = await placeOrder({ user, browser });
+    const elsewhere = await placeOrder();
+    delete browser.jar.accessToken;
+    await store.db.query('DELETE FROM refresh_tokens WHERE user_id = $1', [user.id]);
+    await later(DAY, async () => {
       for (const asked of [order, elsewhere, { id: 99999999 }]) {
         assert.deepEqual(answer(await open(browser, asked)), { status: 401, body: { error: 'Please sign in' } });
       }
-      assert.equal((await browser.call('POST', '/api/auth/refresh')).status, 200);
-      assert.equal((await open(browser, order)).status, 200);
-      assert.deepEqual(answer(await open(browser, elsewhere)), NOT_FOUND);
     });
   });
 });
@@ -268,10 +277,11 @@ describe('a computer people share', { skip }, () => {
       const { browser, user } = await signUp();
       const orders = [await placeOrder({ user, browser })];
       // One placed as a guest, on the same computer.
-      const { accessToken } = browser.jar;
+      const { accessToken, refreshToken } = browser.jar;
       delete browser.jar.accessToken;
+      delete browser.jar.refreshToken;
       orders.push(await placeOrder({ browser }));
-      browser.jar.accessToken = accessToken;
+      Object.assign(browser.jar, { accessToken, refreshToken });
       for (const order of orders) assert.equal((await open(browser, order)).status, 200);
 
       const { status, body } = await leave(browser);
