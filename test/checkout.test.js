@@ -11,6 +11,7 @@ import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 
 import { createTestDatabase, dropTestDatabase, skipReason } from './support/testdb.js';
+import { cookiesFrom } from './support/store.js';
 
 // false, not null: node:test treats `skip: null` as "skip".
 const skip = skipReason() || false;
@@ -152,7 +153,7 @@ async function placeOrder({ lines, user, body = {} }) {
     method: 'POST', headers,
     body: JSON.stringify({ shipping_address: address, email: 'buyer@example.test', ...body }),
   });
-  return { status: res.status, body: await res.json(), owner };
+  return { status: res.status, body: await res.json(), owner, cookie: cookiesFrom(res) };
 }
 
 const orderRow = async (id) => (await db.query('SELECT * FROM orders WHERE id = $1', [id])).rows[0];
@@ -193,9 +194,9 @@ async function webhook(event, signature) {
 
 async function orderAwaitingPayment() {
   const { variantId } = await product({ price: 200 });
-  const { body: order } = await placeOrder({ lines: [{ variantId }] });
-  const { body: session } = await startPayment(order.id);
-  return { order: await orderRow(order.id), reference: session.reference };
+  const { body: order, cookie } = await placeOrder({ lines: [{ variantId }] });
+  const { body: session } = await startPayment(order.id, { cookie });
+  return { order: await orderRow(order.id), reference: session.reference, cookie };
 }
 
 beforeEach(async () => {
@@ -411,8 +412,8 @@ describe('stock', { skip }, () => {
 describe('starting a Paystack payment', { skip }, () => {
   test('charges the order total in pesewas, under the order number, and empties the cart', async () => {
     const { variantId } = await product({ price: 200 });
-    const { body: order, owner } = await placeOrder({ lines: [{ variantId }] });
-    const { status, body } = await startPayment(order.id, { 'x-session-id': owner.session });
+    const { body: order, owner, cookie } = await placeOrder({ lines: [{ variantId }] });
+    const { status, body } = await startPayment(order.id, { 'x-session-id': owner.session, cookie });
     assert.equal(status, 200);
     assert.equal(paystack.initialized[0].amount, 25500);
     assert.equal(paystack.initialized[0].currency, 'GHS');
@@ -423,9 +424,9 @@ describe('starting a Paystack payment', { skip }, () => {
   });
 
   test('a paid order cannot start another payment', async () => {
-    const { order, reference } = await orderAwaitingPayment();
+    const { order, reference, cookie } = await orderAwaitingPayment();
     await webhook(chargeSuccess({ reference, amountGhs: money(order.total), orderId: order.id }));
-    const { status } = await startPayment(order.id);
+    const { status } = await startPayment(order.id, { cookie });
     assert.equal(status, 400);
   });
 
@@ -482,8 +483,8 @@ describe('the Paystack webhook', { skip }, () => {
   });
 
   test('payment page opened twice, paid on the first: the order is still marked paid', async () => {
-    const { order, reference: first } = await orderAwaitingPayment();
-    const { body: second } = await startPayment(order.id);
+    const { order, reference: first, cookie } = await orderAwaitingPayment();
+    const { body: second } = await startPayment(order.id, { cookie });
     assert.notEqual(second.reference, first);
     await webhook(chargeSuccess({ reference: first, amountGhs: money(order.total), orderId: order.id }));
     assert.equal((await orderRow(order.id)).payment_status, 'paid');

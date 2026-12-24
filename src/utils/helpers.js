@@ -1,3 +1,5 @@
+import { randomInt } from 'node:crypto';
+
 export const asyncHandler = (fn) => (req, res, next) =>
   Promise.resolve(fn(req, res, next)).catch(next);
 
@@ -14,9 +16,11 @@ export const badRequest = (msg, details) => new HttpError(400, msg, details);
 export const unauthorized = (msg = 'Unauthorized') => new HttpError(401, msg);
 export const forbidden = (msg = 'Forbidden') => new HttpError(403, msg);
 
+// The date and five random letters or digits. Also the payment's reference on
+// Paystack, so the random part comes from the secure source.
 export function generateOrderNumber() {
   const date = new Date().toISOString().slice(0, 10).replace(/-/g, '');
-  const rand = Math.random().toString(36).slice(2, 7).toUpperCase();
+  const rand = randomInt(36 ** 5).toString(36).padStart(5, '0').toUpperCase();
   return `UP-${date}-${rand}`;
 }
 

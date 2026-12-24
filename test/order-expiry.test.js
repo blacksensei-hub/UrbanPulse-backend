@@ -13,6 +13,7 @@ import crypto from 'node:crypto';
 import { readFileSync } from 'node:fs';
 
 import { createTestDatabase, dropTestDatabase, skipReason } from './support/testdb.js';
+import { cookiesFrom } from './support/store.js';
 
 // false, not null: node:test treats `skip: null` as "skip".
 const skip = skipReason() || false;
@@ -158,15 +159,16 @@ async function shopperWith({ variantId, qty = 2, user }) {
 
 async function call(method, path, headers = {}, body = undefined) {
   const res = await fetch(`${base}${path}`, { method, headers: { 'content-type': 'application/json', ...headers }, body: body && JSON.stringify(body) });
-  return { status: res.status, body: await res.json() };
+  return { status: res.status, body: await res.json(), cookie: cookiesFrom(res) };
 }
 const checkOut = (headers, body) => call('POST', '/api/orders', headers, { shipping_address: address, email: 'guest@example.test', ...body });
 
 // Places an order from a fresh cart; with `pay`, also opens the payment page.
 async function placeOrder({ variantId, qty = 2, user, body = {}, pay = true }) {
-  const headers = await shopperWith({ variantId, qty, user });
-  const { status, body: order } = await checkOut(headers, { ...(user ? { email: user.email } : {}), ...body });
+  const shopper = await shopperWith({ variantId, qty, user });
+  const { status, body: order, cookie } = await checkOut(shopper, { ...(user ? { email: user.email } : {}), ...body });
   assert.equal(status, 201, JSON.stringify(order));
+  const headers = { ...shopper, cookie };
   let reference = null;
   if (pay) {
     const start = await fetch(`${base}/api/checkout/session`, { method: 'POST', headers, body: JSON.stringify({ order_id: order.id }) });
@@ -690,13 +692,13 @@ describe('a refund Paystack refuses', { skip }, () => {
   // A late payment for an expired order whose stock has gone, refused by Paystack.
   async function refundRefused(reason = 'Refund declined: insufficient balance') {
     const variantId = await product({ stock: 5 });
-    const { order, reference } = await placeOrder({ variantId });
+    const { order, reference, headers } = await placeOrder({ variantId });
     await hoursAgo(order.id, 3);
     await runExpiry();
     await db.query('UPDATE product_variants SET stock = 0 WHERE id = $1', [variantId]);
     paystack.refuseRefund = reason;
     await paidOnPaystack(reference, order.id, order.total);
-    return { order, reference };
+    return { order, reference, headers };
   }
 
   test('waits in Payments to refund on the Today page, with its amount and reason', async () => {
@@ -709,8 +711,8 @@ describe('a refund Paystack refuses', { skip }, () => {
   });
 
   test("the customer's order history doesn't show Paystack's reason", async () => {
-    const { order } = await refundRefused();
-    const history = await (await fetch(`${base}/api/orders/${order.id}/history`)).json();
+    const { order, headers } = await refundRefused();
+    const history = await (await fetch(`${base}/api/orders/${order.id}/history`, { headers })).json();
     assert.ok(history.length > 0);
     assert.ok(history.every((h) => h.status !== 'refund_failed' && !/declined|balance/i.test(h.note ?? '')));
   });
