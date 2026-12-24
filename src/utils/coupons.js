@@ -3,6 +3,7 @@
 // only codes that checkout will accept.
 
 import { badRequest } from './helpers.js';
+import { sameMailbox, startOf, startsLike } from './emailAddress.js';
 
 /**
  * Looks a code up and works out its discount, or throws a badRequest saying why
@@ -37,15 +38,16 @@ export async function resolveCoupon(queryFn, coupon_code, { subtotal, shipping, 
   // count. Guests are matched by email, as are customers who once ordered
   // as a guest, so a first-order coupon can't be reused by staying signed out.
   if (cpRow.first_order_only && (userId || email)) {
-    const prev = await queryFn.query(
-      `SELECT id FROM orders
-        WHERE (user_id = $1 OR LOWER(email) = LOWER($2))
+    const { rows: earlier } = await queryFn.query(
+      `SELECT DISTINCT user_id, email FROM orders
+        WHERE (user_id = $1 OR ${startsLike('email', '$2')})
           AND (payment_status IN ('paid', 'refunded')
-               OR (payment_method = 'cod' AND status <> 'cancelled'))
-        LIMIT 1`,
-      [userId ?? null, email ?? null]
+               OR (payment_method = 'cod' AND status <> 'cancelled'))`,
+      [userId ?? null, email ? startOf(email) : null]
     );
-    if (prev.rows.length > 0) throw badRequest('Coupon is valid for first orders only');
+    if (earlier.some((order) => (userId && order.user_id === userId) || sameMailbox(order.email, email))) {
+      throw badRequest('Coupon is valid for first orders only');
+    }
   }
 
   let discount = 0;

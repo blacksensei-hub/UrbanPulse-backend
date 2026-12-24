@@ -128,6 +128,14 @@ With it on, signing in takes the password or Google, and then a code: six digits
 - **It isn't asked for** once Google or a password reset by email has confirmed the address, or if the account has no password yet, like one that the shop opened for an order.
 - **The first password reset by email** also removes a Google account that was linked before the address was confirmed. It can be linked again on the account page.
 
+## Email addresses
+
+One rule in `src/utils/emailAddress.js` says when two addresses are the same: capitals don't matter, and neither do the dots in a Gmail address. New accounts are stored that way, and nothing else in an address is changed.
+
+- **Older accounts can be written differently.** Google sign-in kept Google's spelling, and sign-up cut off what came after a `+` (Gmail, Outlook, iCloud) or a `-` (Yahoo). They're found all the same, so look accounts up with the functions there and not with `WHERE email =`.
+- **A password** opens the account it belongs to, among those the address could mean.
+- **A reset link, Google and New order** need an address that surely leads to the account's mailbox. The link goes to the address on the account.
+
 ## Too many tries
 
 - **Wrong passwords at sign-in:** after five in 15 minutes, for one account from one internet address, that address has to wait before it can sign in to that account. Nobody else does. Signing in, or a new password, starts the count again. An email without an account gets the same answers.
@@ -175,7 +183,7 @@ npm test           # pricing checks, then the tests in test/
 
 The tests go through the real routes. Among them:
 - `checkout.test.js`: order totals, coupons, store credit, stock (including two customers buying the last unit at once), and the Paystack payment that marks an order paid
-- `sign-in.test.js`: signing in with a password or Google, with and without two-factor sign-in, how many wrong tries there are, what counts as being signed in, and what it takes to change how an account signs in or to delete it
+- `sign-in.test.js`: signing in with a password or Google, with and without two-factor sign-in, finding an account however its email address is written, how many wrong tries there are, what counts as being signed in, and what it takes to change how an account signs in or to delete it
 - `order-access.test.js`: who can open an order, get its receipt, pay for it or return it, and coming back from Paystack
 - `order-expiry.test.js` and `money-back.test.js`: releasing unpaid orders, and refunds of every kind
 - `admin-orders.test.js` and `admin-new-order.test.js`: every way an admin can change or place an order, what each gives back, and what the customer is told
