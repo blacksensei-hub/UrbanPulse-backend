@@ -5,7 +5,6 @@
 
 import { after, before, beforeEach, describe, test } from 'node:test';
 import assert from 'node:assert/strict';
-import { setTimeout as wait } from 'node:timers/promises';
 
 import { skipReason } from './support/testdb.js';
 import { openStore } from './support/store.js';
@@ -147,13 +146,13 @@ describe('telling everyone who waits', { skip }, () => {
   test('somebody who asked again while their message failed is still waiting once', async () => {
     const item = await store.product({ stock: 1 });
     await waitFor(item, { email: 'ama@example.test' });
-    store.mail.refuse = true;
-    store.mail.onMessage = null;
-    const run = notifyBackInStock();
-    // It's marked before it goes, so from then on she can ask again.
-    for (let i = 0; i < 100 && (await stillWaiting()).length; i += 1) await wait(5);
-    await waitFor(item, { email: 'ama@example.test' });
-    assert.equal(await run, 0);
+    let again;
+    store.mail.onMessage = async () => {
+      again = await waitFor(item, { email: 'ama@example.test' }).then(() => 'added', (err) => err.message);
+      return false; // and then the message is turned away
+    };
+    assert.equal(await notifyBackInStock(), 0);
+    assert.equal(again, 'added');
     assert.deepEqual(await stillWaiting(), ['ama@example.test']);
   });
 });
