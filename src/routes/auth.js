@@ -96,10 +96,10 @@ async function createSession(userId, refreshToken, req) {
   );
 }
 
-// Whether nobody signed in to this account from this kind of device in the last
-// 90 days. The address and the browser's version don't count: mobile data and
-// updates change them, and the same phone would be new again and again.
 async function isNewDevice(userId, req) {
+  // New means that nobody signed in to this account from this kind of device in
+  // the last 90 days. The address and the browser's version don't count: mobile
+  // data and updates change them, and the same phone would be new every time.
   const { rows } = await query(
     `SELECT DISTINCT user_agent FROM login_events
      WHERE user_id = $1 AND success = true AND created_at > NOW() - INTERVAL '90 days'`,
