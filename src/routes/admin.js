@@ -14,6 +14,7 @@ import { sendEmail, emailTemplates } from '../utils/email.js';
 import { sendSMS } from '../utils/sms.js';
 import { refundTransaction } from '../utils/paystackHelper.js';
 import { checkAndQualifyReferral, generateReferralCode } from '../utils/referral.js';
+import { accountOf, isEmail, storedAddress } from '../utils/emailAddress.js';
 import { renderTemplate } from '../utils/templateRenderer.js';
 import crypto from 'crypto';
 import { getSettings, invalidateSettings } from '../utils/settingsCache.js';
@@ -494,30 +495,17 @@ const cedis = (v) => `GH₵ ${Number(v).toFixed(2)}`;
 
 // ───────── Manual order creation ─────────
 
-// How sign-up stores an email address (routes/auth.js), or null if it isn't one.
-async function signUpEmail(raw) {
-  const form = { body: { email: raw } };
-  await body('email').isEmail().normalizeEmail().run(form);
-  return validationResult(form).isEmpty() ? form.body.email : null;
-}
-
 // The account a New order goes on. A new email gets an account in the name the
 // admin gives; the customer can set its password with "Forgot password".
 async function customerForOrder(client, { user_id, email, name, phone }) {
-  if (user_id) {
-    const { rows: [u] } = await client.query('SELECT id, email, name, phone FROM users WHERE id=$1', [user_id]);
+  const typed = String(email ?? '').trim();
+  if (!user_id && !isEmail(typed)) throw badRequest("Enter the customer's email address");
+  const id = user_id || (await accountOf(client, typed))?.id;
+  if (id) {
+    const { rows: [u] } = await client.query('SELECT id, email, name, phone FROM users WHERE id=$1', [id]);
     if (!u) throw notFound('Customer not found');
     return u;
   }
-  const typed = String(email ?? '').trim();
-  const stored = await signUpEmail(typed);
-  if (!stored) throw badRequest("Enter the customer's email address");
-  const { rows: [known] } = await client.query(
-    `SELECT id, email, name, phone FROM users WHERE LOWER(email) IN (LOWER($1), LOWER($2))
-      ORDER BY LOWER(email) = LOWER($1) DESC LIMIT 1`,
-    [typed, stored]
-  );
-  if (known) return known;
 
   const fullName = String(name ?? '').trim().slice(0, 100);
   if (!fullName) throw badRequest('No customer has that email yet. To add them, choose "New customer" and enter their name.');
@@ -530,7 +518,7 @@ async function customerForOrder(client, { user_id, email, name, phone }) {
   const { rows: [created] } = await client.query(
     `INSERT INTO users (email, name, phone, role, referral_code) VALUES ($1,$2,$3,'customer',$4)
      RETURNING id, email, name, phone`,
-    [stored, fullName, String(phone ?? '').trim().slice(0, 50) || null, referralCode]
+    [storedAddress(typed), fullName, String(phone ?? '').trim().slice(0, 50) || null, referralCode]
   );
   return created;
 }
@@ -1228,6 +1216,10 @@ router.get('/loyalty/overview', asyncHandler(async (_req, res) => {
   });
 }));
 
+// Searching by an email address, or part of one, leaves out the dots: Gmail
+// addresses are stored without them.
+const addressLike = (column, param) => `replace(${column}, '.', '') ILIKE replace(${param}, '.', '')`;
+
 // ───────── Activity logs ─────────
 router.get('/logs', asyncHandler(async (req, res) => {
   const { admin_id, action, from, to, q } = req.query;
@@ -1237,7 +1229,7 @@ router.get('/logs', asyncHandler(async (req, res) => {
   if (action) { params.push(action); wh.push(`l.action = $${params.length}`); }
   if (from) { params.push(from); wh.push(`l.created_at >= $${params.length}`); }
   if (to) { params.push(to); wh.push(`l.created_at <= $${params.length}`); }
-  if (q) { params.push(`%${q}%`); wh.push(`(u.email ILIKE $${params.length} OR l.action ILIKE $${params.length})`); }
+  if (q) { params.push(`%${q}%`); wh.push(`(${addressLike('u.email', `$${params.length}`)} OR l.action ILIKE $${params.length})`); }
   const where = wh.length ? `WHERE ${wh.join(' AND ')}` : '';
   const { rows } = await query(
     `SELECT l.id, l.admin_id, l.action, l.details,
@@ -2002,14 +1994,14 @@ router.get('/search', asyncHandler(async (req, res) => {
   const [customers, orders, products, returns_] = await Promise.all([
     query(
       `SELECT id, name, email FROM users
-       WHERE role='customer' AND (name ILIKE $1 OR email ILIKE $1 OR phone ILIKE $1)
+       WHERE role='customer' AND (name ILIKE $1 OR ${addressLike('email', '$1')} OR phone ILIKE $1)
        LIMIT 4`,
       [like]
     ),
     query(
       `SELECT o.id, o.order_number, o.status, COALESCE(u.name, o.email) AS customer
        FROM orders o LEFT JOIN users u ON o.user_id = u.id
-       WHERE o.order_number ILIKE $1 OR u.name ILIKE $1 OR o.email ILIKE $1
+       WHERE o.order_number ILIKE $1 OR u.name ILIKE $1 OR ${addressLike('o.email', '$1')}
        LIMIT 4`,
       [like]
     ),

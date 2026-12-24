@@ -2,10 +2,11 @@
 //
 // What counts as being signed in: a finished sign-in, and nothing else the API
 // signs. With two-step sign-in on, finishing takes the password or Google, and
-// then a code. Also here: how many wrong tries and reset emails there are,
-// changing how an account signs in, deleting it, signing other devices out, and
-// what else has a token of its own: renewing a sign-in, viewing the store as a
-// customer, and unsubscribe links.
+// then a code. Also here: finding an account however its email address is
+// written, how many wrong tries and reset emails there are, changing how an
+// account signs in, deleting it, signing other devices out, and what else has a
+// token of its own: renewing a sign-in, viewing the store as a customer, and
+// unsubscribe links.
 
 import { after, before, beforeEach, describe, mock, test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -267,6 +268,42 @@ describe('wrong passwords at sign-in', { skip }, () => {
     assert.deepEqual(answers.map(([status]) => status), [401, 401, 401, 401, 401, 429, 429, 401, 401, 401, 401, 401, 429, 429]);
     assert.deepEqual(await answersTo({ email: 'nobody@example.test' }), answers);
     assert.deepEqual(await answersTo({ email: 'nobody-else@example.test' }), answers);
+  });
+
+  test('they count together however the email is written, with an account or without', async () => {
+    await account('two-spellings');
+    for (const name of ['two-spellings', 'nobody-at-all']) {
+      const browser = elsewhere();
+      const answers = [];
+      for (const written of [name, name.toUpperCase(), name, name.toUpperCase(), name, name.toUpperCase()]) {
+        answers.push((await guess(browser, { email: `${written}@Example.test` })).status);
+      }
+      assert.deepEqual(answers, [401, 401, 401, 401, 401, 429], name);
+    }
+  });
+
+  test('with two accounts from before, they count for each, and signing in starts its own count again', async () => {
+    const [one, other] = [await account('Two-Counts'), await account('two-counts', { password: null })];
+    await change(other.browser, 'password/set', { password: NEW_PASSWORD });
+    const browser = elsewhere();
+    for (let wrong = 1; wrong <= 4; wrong += 1) assert.equal((await guess(browser, one)).status, 401);
+    assert.equal((await signIn(browser, other, NEW_PASSWORD)).body.user?.id, other.id);
+    const answers = [];
+    for (let wrong = 1; wrong <= 5; wrong += 1) answers.push((await guess(browser, one)).status);
+    assert.deepEqual(answers, [401, 429, 429, 429, 429], "the first one's fifth, and then it waits");
+    assert.equal((await signIn(browser, other, NEW_PASSWORD)).status, 429, 'five for the other one too');
+  });
+
+  test('next to an account with a password, one that is blocked or only uses Google has no part in it', async () => {
+    const blocked = await account('Next-To-It');
+    await store.db.query('UPDATE users SET is_blocked = true WHERE id = $1', [blocked.id]);
+    await account('NEXT-TO-IT', { password: null });
+    const owner = await account('next-to-it');
+    const browser = elsewhere();
+    for (let round = 1; round <= 2; round += 1) {
+      for (let wrong = 1; wrong <= 4; wrong += 1) assert.equal((await guess(browser, owner)).status, 401);
+      assert.equal((await signIn(browser, owner)).status, 200);
+    }
   });
 });
 
@@ -551,6 +588,52 @@ describe('Google, for an address that already has an account', { skip }, () => {
   });
 });
 
+describe('an email address, however it is written', { skip }, () => {
+  const signUp = (email) => store.call('POST', '/api/auth/register', { body: { email, password: PASSWORD, name: 'Name' } });
+  const signedIn = async (owner, password) => (await signIn(store.browser(), owner, password)).body.user?.id;
+
+  test('leads to an account opened with Google: with its password, by reset email and at sign-up', async () => {
+    const owner = await account('Opened.With-Google', { password: null });
+    const typed = { email: 'opened.with-google@Example.test' };
+    assert.equal((await change(owner.browser, 'password/set', { password: PASSWORD })).status, 200);
+    assert.equal(await signedIn(typed), owner.id);
+    refused(await signUp(typed.email), 'Email already in use');
+    await forgotPassword(typed);
+    assert.equal((await resetPassword(resetLinks(owner)[0])).status, 200, 'sent to the address on the account');
+    assert.equal(await signedIn(typed, NEW_PASSWORD), owner.id);
+  });
+
+  test('is kept in small letters, and otherwise as it was given', async () => {
+    const opened = [await signUp('Signed.Up+Shop@Example.test'), await signInWithGoogle(store.browser(), { id: 'new-one', email: 'With.Google+Shop@Example.test' })];
+    assert.deepEqual(opened.map(({ body }) => body.user?.email), ['signed.up+shop@example.test', 'with.google+shop@example.test']);
+  });
+
+  test('opens one account, also when it signs up twice at the same moment', async () => {
+    const answers = await Promise.all(['Twice-At-Once@example.test', 'twice-at-once@example.test'].map(signUp));
+    assert.deepEqual(answers.map(({ status, body }) => [status, body.error]).sort(), [[201, undefined], [400, 'Email already in use']]);
+  });
+
+  test('with two accounts from before: the exact spelling comes first, and a password opens its own', async () => {
+    const one = await account('Two-Accounts');
+    const other = await account('two-accounts', { password: null });
+    assert.equal((await change(other.browser, 'password/set', { password: NEW_PASSWORD })).status, 200);
+    assert.equal(await signedIn(one), one.id);
+    assert.equal(await signedIn(one, NEW_PASSWORD), other.id);
+    for (const owner of [one, other]) {
+      await forgotPassword(owner);
+      assert.equal(resetLinks(owner).length, 1);
+    }
+  });
+
+  test('finds a customer in the admin search, with its dots or without', async () => {
+    const { id } = await account('admin.search');
+    for (const q of ['admin.search@example.test', 'AdminSearch@', 'a.dminsearch']) {
+      const { body } = await store.admin('GET', `/search?q=${q}`);
+      assert.deepEqual(body.results.map((found) => [found.type, found.id]), [['customer', id]], q);
+    }
+  });
+});
+
 describe('signing other devices out', { skip }, () => {
   // What a device gets when its sign-in runs out and it asks for a new one.
   const renewed = async (...browsers) => {
@@ -658,6 +741,17 @@ describe('without two-step sign-in', { skip }, () => {
       assert.equal((await mine(browser)).body.user?.id, owner.id);
     });
   }
+
+  test("a blocked account doesn't open, and one without a password says to use Google", async () => {
+    const [blocked, onlyGoogle] = [await account('blocked'), await account('no-password', { password: null })];
+    await store.db.query('UPDATE users SET is_blocked = true WHERE id = $1', [blocked.id]);
+    assert.equal((await signIn(store.browser(), blocked)).status, 401);
+    const { rows: logged } = await store.db.query('SELECT reason FROM login_events WHERE user_id = $1 AND NOT success', [blocked.id]);
+    assert.deepEqual(logged, [{ reason: 'password_bad' }]);
+    const { status, body } = await signIn(store.browser(), onlyGoogle);
+    assert.equal(status, 400);
+    assert.match(body.message, /^This account uses Google sign-in/);
+  });
 
   test('an account with no role on record can sign in too', async () => {
     const { id, browser } = await account('no-role', { role: null });

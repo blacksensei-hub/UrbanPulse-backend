@@ -10,6 +10,7 @@ import { redeemPoints } from '../utils/loyalty.js';
 import { logger } from '../utils/logger.js';
 import { shippingFor, bundleDiscount, orderTotals } from '../utils/pricing.js';
 import { resolveCoupon } from '../utils/coupons.js';
+import { sameMailbox } from '../utils/emailAddress.js';
 import { addOrderItem } from '../utils/orderItems.js';
 import { openOrder, rememberOrder } from '../utils/orderAccess.js';
 import { lookupLimiter } from '../utils/rateLimiter.js';
@@ -300,7 +301,7 @@ router.post('/track', lookupLimiter, asyncHandler(async (req, res) => {
   );
   const addr = typeof o?.shipping_address === 'string' ? JSON.parse(o.shipping_address) : o?.shipping_address;
   const matches = o && (contact.includes('@')
-    ? [o.email, o.user_email].some((e) => e && e.toLowerCase() === contact)
+    ? [o.email, o.user_email].some((e) => e && sameMailbox(e, contact))
     : lastDigits(contact).length === 9 && lastDigits(addr?.phone) === lastDigits(contact));
   if (!matches) return res.status(404).json({ error: notFoundMsg });
 

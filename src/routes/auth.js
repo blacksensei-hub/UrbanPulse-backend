@@ -11,6 +11,7 @@ import { signAccess, signRefresh, requireAuth, COOKIE_OPTS, viewAsMiddleware, re
 import { authLimiter, dataExportLimiter } from '../utils/rateLimiter.js';
 import { sendEmail, emailTemplates } from '../utils/email.js';
 import { generateReferralCode } from '../utils/referral.js';
+import { accountOf, cutShort, possibleAccounts, storedAddress } from '../utils/emailAddress.js';
 import { logAdminAction } from '../utils/adminLog.js';
 import { verifyGoogleIdToken } from '../utils/googleAuth.js';
 import { ORDERS_COOKIE } from '../utils/orderAccess.js';
@@ -27,7 +28,9 @@ const validate = (req) => {
   if (!errors.isEmpty()) throw badRequest(errors.array()[0].msg, errors.array());
 };
 
-const ENTER_EMAIL = 'Enter a valid email address.';
+// Left as it's typed: utils/emailAddress.js says whose it is.
+const emailField = body('email', 'Enter a valid email address.').isString().bail().isEmail();
+const EMAIL_IN_USE = 'Email already in use';
 const PASSWORD_LENGTH = 'Use at least 8 characters for your password.';
 const SIGN_IN_TIMED_OUT = 'Your sign-in timed out. Enter your email and password again.';
 const RESET_LINK_EXPIRED = 'This reset link has expired or was already used. Request a new one.';
@@ -116,31 +119,38 @@ const oneAtATime = (c, what) => c.query('SELECT pg_advisory_xact_lock(hashtextex
 // has to, so a customer can't be kept out from somewhere else. Signing in, or a
 // new password, starts the count again.
 //
+// An email can mean more than one account (utils/emailAddress.js). Each has its
+// own count, and a wrong password counts for each one it was compared with.
+//
 // An email without an account gets the same answers. Its tries are logged with a
 // fingerprint of it, which can't be turned back into the email.
-async function limitSignIn(userId, email, right, req) {
-  const fingerprint = crypto.createHmac('sha256', process.env.JWT_SECRET).update(`sign-in:${email}`).digest('hex').slice(0, 32);
-  const wrong = userId ? 'password_bad' : `password_bad:${fingerprint}`;
+async function limitSignIn(userIds, email, right, req) {
+  const fingerprint = crypto.createHmac('sha256', process.env.JWT_SECRET).update(`sign-in:${cutShort(email)}`).digest('hex').slice(0, 32);
   const ip = getIp(req);
-  await tx(async (c) => {
-    await oneAtATime(c, `sign-in ${userId} ${wrong} ${ip}`);
-    // admin_logs is indexed by date only, so the 15 minutes are there twice.
-    const { rows: [{ tries }] } = await c.query(
-      `SELECT COUNT(*)::int AS tries FROM login_events tried
-       WHERE (user_id = $1 OR ($1::int IS NULL AND user_id IS NULL)) AND reason = $2 AND ip_address = $3
-         AND created_at > NOW() - INTERVAL '15 minutes'
-         AND NOT EXISTS (
-           SELECT 1 FROM login_events
-           WHERE user_id = $1 AND ip_address = $3 AND success AND created_at > tried.created_at)
-         AND NOT EXISTS (
-           SELECT 1 FROM admin_logs
-           WHERE admin_id = $1 AND action LIKE 'user.password_set%' AND created_at > tried.created_at
-             AND created_at > NOW() - INTERVAL '15 minutes')`,
-      [userId ?? null, wrong, ip]
-    );
-    if (tries >= 5) throw new HttpError(429, TOO_MANY_TRIES);
-    if (!right) await logLoginEvent(userId, req, false, wrong, c);
-  });
+  let wait = false;
+  for (const userId of userIds.length ? userIds : [null]) {
+    const wrong = userId ? 'password_bad' : `password_bad:${fingerprint}`;
+    await tx(async (c) => {
+      await oneAtATime(c, `sign-in ${userId} ${wrong} ${ip}`);
+      // admin_logs is indexed by date only, so the 15 minutes are there twice.
+      const { rows: [{ tries }] } = await c.query(
+        `SELECT COUNT(*)::int AS tries FROM login_events tried
+         WHERE (user_id = $1 OR ($1::int IS NULL AND user_id IS NULL)) AND reason = $2 AND ip_address = $3
+           AND created_at > NOW() - INTERVAL '15 minutes'
+           AND NOT EXISTS (
+             SELECT 1 FROM login_events
+             WHERE user_id = $1 AND ip_address = $3 AND success AND created_at > tried.created_at)
+           AND NOT EXISTS (
+             SELECT 1 FROM admin_logs
+             WHERE admin_id = $1 AND action LIKE 'user.password_set%' AND created_at > tried.created_at
+               AND created_at > NOW() - INTERVAL '15 minutes')`,
+        [userId, wrong, ip]
+      );
+      if (tries >= 5) wait = true;
+      else if (!right) await logLoginEvent(userId, req, false, wrong, c);
+    });
+  }
+  if (wait) throw new HttpError(429, TOO_MANY_TRIES);
 }
 
 // What an account's owner proves themself with. The row stays locked until the
@@ -327,14 +337,13 @@ function userPayload(u) {
 router.post(
   '/register',
   authLimiter,
-  body('email', ENTER_EMAIL).isEmail().normalizeEmail(),
+  emailField,
   body('password', PASSWORD_LENGTH).isLength({ min: 8 }),
   body('name', 'Enter your name, up to 100 characters.').isString().trim().isLength({ min: 1, max: 100 }),
   asyncHandler(async (req, res) => {
     validate(req);
     const { email, password, name, referral_code: incomingCode } = req.body;
-    const existing = await query('SELECT id FROM users WHERE email = $1', [email]);
-    if (existing.rows[0]) throw badRequest('Email already in use');
+    if ((await possibleAccounts(pool, email)).length) throw badRequest(EMAIL_IN_USE);
     const hash = await bcrypt.hash(password, 12);
 
     // Generate collision-safe referral code
@@ -353,11 +362,14 @@ router.post(
                  avatar_url, email_verified,
                  google_id IS NOT NULL AS has_google,
                  password_hash IS NOT NULL AS has_password`,
-      [email, hash, name, referralCode]
-    );
+      [storedAddress(email), hash, name, referralCode]
+    ).catch((err) => {
+      if (err.code !== '23505') throw err;
+      throw badRequest(EMAIL_IN_USE); // opened a moment ago, by another request
+    });
     const user = rows[0];
 
-    await applyReferralIfValid(user.id, email, incomingCode);
+    await applyReferralIfValid(user.id, user.email, incomingCode);
 
     const access = signAccess(user);
     const refresh = signRefresh(user);
@@ -383,32 +395,44 @@ router.post(
 router.post(
   '/login',
   authLimiter,
-  body('email', ENTER_EMAIL).isEmail().normalizeEmail(),
+  emailField,
   body('password', 'Enter your password.').isString(),
   asyncHandler(async (req, res) => {
     validate(req);
     const { email, password } = req.body;
-    const { rows } = await query(
+    const ids = (await possibleAccounts(pool, email)).map((account) => account.id);
+    const { rows: accounts } = await query(
       `SELECT id, email, name, role, password_hash, is_blocked,
               referral_code, store_credit_ghs, loyalty_points, loyalty_tier, loyalty_lifetime_points, totp_enabled,
               avatar_url, email_verified,
               google_id IS NOT NULL AS has_google,
               password_hash IS NOT NULL AS has_password
-       FROM users WHERE email = $1`,
-      [email]
+       FROM users WHERE id = ANY($1::int[]) ORDER BY array_position($1::int[], id)`,
+      [ids]
     );
-    const user = rows[0];
 
     // Google-only account — password_hash is NULL
-    if (user && !user.password_hash) {
+    if (accounts.length && !accounts.some((account) => account.password_hash)) {
       return res.status(400).json({
         message: 'This account uses Google sign-in. Sign in with Google or use the password reset flow to set a password.',
       });
     }
 
-    const right = Boolean(user) && !user.is_blocked && await bcrypt.compare(password, user.password_hash);
-    await limitSignIn(user?.id, email, right, req);
-    if (!right) throw unauthorized('Wrong email or password.');
+    // Some customers have two accounts, from when the spelling of an address
+    // made a difference. The password says which one they mean.
+    const usable = accounts.filter((account) => account.password_hash && !account.is_blocked);
+    let user;
+    for (const account of usable) {
+      if (await bcrypt.compare(password, account.password_hash)) {
+        user = account;
+        break;
+      }
+    }
+    // No password is compared with a blocked account. When there's no other, the
+    // try is logged on it all the same.
+    const tried = usable.length ? usable : accounts;
+    await limitSignIn((user ? [user] : tried).map((account) => account.id), email, Boolean(user), req);
+    if (!user) throw unauthorized('Wrong email or password.');
 
     await query('UPDATE users SET last_login = NOW() WHERE id = $1', [user.id]);
 
@@ -460,13 +484,6 @@ router.post('/login/verify-totp', authLimiter, asyncHandler(async (req, res) => 
 
 // ── POST /api/auth/google ─────────────────────────────────────────────────────
 
-// An address from Google the way sign-up stores it: in small letters, and for
-// Gmail without the dots, which Gmail ignores.
-function asSignUpStoresIt(email) {
-  const [name, domain] = email.toLowerCase().split('@');
-  return `${domain === 'gmail.com' ? name.replaceAll('.', '') : name}@${domain}`;
-}
-
 router.post('/google', authLimiter, asyncHandler(async (req, res) => {
   const { id_token, password, referral_code: incomingCode } = req.body;
   if (!id_token) throw badRequest('id_token is required');
@@ -495,13 +512,14 @@ router.post('/google', authLimiter, asyncHandler(async (req, res) => {
 
   if (!user) {
     // b) Look up by email
+    const account = await accountOf(pool, email);
     const { rows: [byEmail] } = await query(
       `SELECT id, email, name, role, is_blocked, totp_enabled, google_id,
               referral_code, store_credit_ghs, loyalty_points, loyalty_tier, loyalty_lifetime_points, avatar_url, email_verified,
               google_id IS NOT NULL AS has_google,
               password_hash IS NOT NULL AS has_password
-       FROM users WHERE email IN ($1, $2) ORDER BY email = $1 DESC LIMIT 1`,
-      [email, asSignUpStoresIt(email)]
+       FROM users WHERE id = $1`,
+      [account?.id]
     );
 
     if (byEmail) {
@@ -570,9 +588,9 @@ router.post('/google', authLimiter, asyncHandler(async (req, res) => {
                    referral_code, store_credit_ghs, loyalty_points, loyalty_tier, loyalty_lifetime_points, avatar_url, email_verified,
                    google_id IS NOT NULL AS has_google,
                    password_hash IS NOT NULL AS has_password`,
-        [email, displayName, googleSub, picture ?? null, referralCode]
+        [storedAddress(email), displayName, googleSub, picture ?? null, referralCode]
       );
-      await applyReferralIfValid(created.id, email, incomingCode);
+      await applyReferralIfValid(created.id, created.email, incomingCode);
       user = created;
     }
   }
@@ -799,24 +817,23 @@ router.put('/me', requireAuth, asyncHandler(async (req, res) => {
 router.post(
   '/forgot-password',
   authLimiter,
-  body('email', ENTER_EMAIL).isEmail().normalizeEmail(),
+  emailField,
   asyncHandler(async (req, res) => {
     validate(req);
-    const { email } = req.body;
-    const { rows } = await query('SELECT id FROM users WHERE email = $1', [email]);
-    if (rows[0]) {
+    const account = await accountOf(pool, req.body.email);
+    if (account) {
       const token = crypto.randomBytes(32).toString('hex');
       const tokenHash = crypto.createHash('sha256').update(token).digest('hex');
       // At most three an hour for one account. The links in them work for that
       // long, so whoever asks for a fourth still has one to use. The answer stays
       // the same, because it would tell whether there's an account.
       const added = await tx(async (c) => {
-        await oneAtATime(c, `reset ${rows[0].id}`);
+        await oneAtATime(c, `reset ${account.id}`);
         const { rowCount } = await c.query(
           `INSERT INTO refresh_tokens (user_id, token_hash, expires_at)
            SELECT $1::int, $2, NOW() + INTERVAL '1 hour'
            WHERE (SELECT COUNT(*) FROM refresh_tokens WHERE user_id = $1 AND token_hash LIKE 'reset:%' AND expires_at > NOW()) < 3`,
-          [rows[0].id, `reset:${tokenHash}`]
+          [account.id, `reset:${tokenHash}`]
         );
         return rowCount > 0;
       });
@@ -824,8 +841,8 @@ router.post(
 
       const link = `${process.env.FRONTEND_URL}/reset-password?token=${token}`;
       const tpl = emailTemplates.passwordReset(link);
-      await sendEmail({ to: email, ...tpl }).catch(async (err) => {
-        logger.error('Password reset email failed', { userId: rows[0].id, err: err.message });
+      await sendEmail({ to: account.email, ...tpl }).catch(async (err) => {
+        logger.error('Password reset email failed', { userId: account.id, err: err.message });
         await query('DELETE FROM refresh_tokens WHERE token_hash = $1', [`reset:${tokenHash}`]); // so it doesn't count
       });
     }
