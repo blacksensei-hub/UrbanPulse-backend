@@ -31,6 +31,9 @@ export const pool = new Pool({
   ssl: process.env.NODE_ENV === 'production' ? { rejectUnauthorized: false } : false,
   max: 20,
   idleTimeoutMillis: 30000,
+  // When every connection is busy, a request fails after this long instead of
+  // waiting for good.
+  connectionTimeoutMillis: 10000,
 });
 
 pool.on('error', (err) => {

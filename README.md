@@ -195,6 +195,7 @@ The tests go through the real routes. Among them:
 - `sign-in.test.js`: signing in with a password or Google, with and without two-factor sign-in, finding an account however its email address is written, how many wrong tries there are, what counts as being signed in, and what it takes to change how an account signs in or to delete it
 - `order-access.test.js`: who can open an order, get its receipt, pay for it or return it, and coming back from Paystack
 - `order-expiry.test.js` and `money-back.test.js`: releasing unpaid orders, and refunds of every kind
+- `checkout-rush.test.js`: many people buying the same things at once, also while a refund, a return or a late payment changes the same stock
 - `admin-orders.test.js` and `admin-new-order.test.js`: every way an admin can change or place an order, what each gives back, and what the customer is told
 - `abandoned-cart.test.js`: who gets the email about a bag left behind, and that checkout accepts the code in it
 - `emails-after-answering.test.js`: the emails nobody waits for still go out when Vercel pauses the app, and which sign-ins get one

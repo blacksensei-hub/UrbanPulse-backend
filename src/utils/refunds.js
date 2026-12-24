@@ -14,6 +14,7 @@
 // was then refunded returns its credit and points once.
 
 import { getSettings } from './settingsCache.js';
+import { byStockOrder } from './stockOrder.js';
 
 // The order row, locked until the caller's transaction ends.
 export async function lockOrder(client, orderId) {
@@ -90,7 +91,7 @@ export async function returnPointsRedeemed(client, order) {
     [order.id, order.user_id]
   );
   if (r.points <= 0) return 0;
-  const cfg = await getSettings();
+  const cfg = await getSettings(client);
   const expireDays = Number(cfg.loyalty_points_expire_days ?? 365);
   await client.query('UPDATE users SET loyalty_points = loyalty_points + $1 WHERE id = $2', [r.points, order.user_id]);
   await client.query(
@@ -155,7 +156,7 @@ export async function reinstateExpiredOrder(client, order) {
         WHERE oi.order_id = $1`,
       [order.id]
     );
-    for (const item of items) {
+    for (const item of items.sort(byStockOrder)) {
       if (!item.variant_id) continue;
       if (item.is_preorder) {
         const took = await client.query(

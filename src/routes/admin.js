@@ -25,6 +25,7 @@ import { lockOrder, refundedSoFar, rollbackPreorderCount, returnCreditSpent, ret
 import { refundPayment, startPayment } from '../utils/payments.js';
 import { ORDER_STATUSES, statusLabel, setOrderStatus, notifyOrderStatus } from '../utils/orderStatus.js';
 import { variantsById, wholeQuantity, addOrderItem, changeOrderItems, totalsForItems } from '../utils/orderItems.js';
+import { byStockOrder } from '../utils/stockOrder.js';
 import { logger } from '../utils/logger.js';
 import { normalizeCategory } from '../utils/category.js';
 import { notifyBackInStock, isMissingTable } from '../utils/stockAlerts.js';
@@ -587,7 +588,7 @@ router.post(
         const variant = variants.get(Number(variant_id));
         if (!variant) throw badRequest("One of those products isn't in the store any more");
         return { ...variant, quantity: wholeQuantity(quantity) };
-      }).sort((a, b) => a.variant_id - b.variant_id);
+      }).sort(byStockOrder);
       // The total the form shows: the items, with no delivery fee or VAT.
       const total = lines.reduce((sum, line) => sum + Number(line.price) * line.quantity, 0).toFixed(2);
       const address = tidyAddress(req.body.shipping_address);
@@ -871,9 +872,6 @@ router.post('/orders/:id/refund', asyncHandler(async (req, res) => {
       [order.id, 'refunded', 'Refunded via Paystack by admin']
     );
 
-    await returnCreditSpent(c, order, 'refund');
-    await returnPointsRedeemed(c, order);
-
     // Restock: only non-preorder items actually decremented stock at order
     // creation (preorder items incremented products.preorder_count instead,
     // which rollbackPreorderCount below already reverses) — refunding a
@@ -884,7 +882,8 @@ router.post('/orders/:id/refund', asyncHandler(async (req, res) => {
               (oi.quantity - COALESCE((SELECT SUM(ri.quantity) FROM return_items ri
                                          JOIN returns r ON r.id = ri.return_id
                                         WHERE ri.order_item_id = oi.id AND r.status = 'refunded'), 0))::int AS quantity
-         FROM order_items oi WHERE oi.order_id = $1`,
+         FROM order_items oi WHERE oi.order_id = $1
+        ORDER BY oi.variant_id`,
       [order.id]
     );
     for (const item of items) {
@@ -906,6 +905,10 @@ router.post('/orders/:id/refund', asyncHandler(async (req, res) => {
 
     // Roll back preorder_count for any preorder items in this order
     await rollbackPreorderCount(c, order.id);
+    // The customer comes after the stock, as at checkout: they may be ordering
+    // the same things again right now.
+    await returnCreditSpent(c, order, 'refund');
+    await returnPointsRedeemed(c, order);
     await clawbackPointsForOrder(c, order.id);
 
     ({ rows: [updated] } = await c.query('SELECT * FROM orders WHERE id = $1', [order.id]));
@@ -1402,24 +1405,12 @@ router.post('/returns/:id/refund', asyncHandler(async (req, res) => {
   }
 
   const { rows: returnItems } = await query(
-    'SELECT * FROM return_items WHERE return_id = $1',
+    'SELECT * FROM return_items WHERE return_id = $1 ORDER BY variant_id',
     [ret.id]
   );
 
   let updatedReturn;
   await tx(async (c) => {
-    if (ret.resolution === 'store_credit') {
-      await c.query(
-        'UPDATE users SET store_credit_ghs = store_credit_ghs + $1 WHERE id = $2',
-        [amount, ret.user_id]
-      );
-      await c.query(
-        `INSERT INTO store_credit_ledger (user_id, amount_ghs, reason, related_id)
-         VALUES ($1, $2, 'refund', $3)`,
-        [ret.user_id, amount, ret.id]
-      );
-    }
-
     if (restock) {
       for (const item of returnItems) {
         if (item.variant_id) {
@@ -1445,6 +1436,18 @@ router.post('/returns/:id/refund', asyncHandler(async (req, res) => {
       }
     }
 
+    // After the stock, as at checkout.
+    if (ret.resolution === 'store_credit') {
+      await c.query(
+        'UPDATE users SET store_credit_ghs = store_credit_ghs + $1 WHERE id = $2',
+        [amount, ret.user_id]
+      );
+      await c.query(
+        `INSERT INTO store_credit_ledger (user_id, amount_ghs, reason, related_id)
+         VALUES ($1, $2, 'refund', $3)`,
+        [ret.user_id, amount, ret.id]
+      );
+    }
     await clawbackPointsForOrder(c, ret.order_id);
 
     ({ rows: [updatedReturn] } = await c.query('SELECT * FROM returns WHERE id = $1', [ret.id]));

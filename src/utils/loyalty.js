@@ -3,6 +3,10 @@ import { getSettings } from './settingsCache.js';
 import { logger } from './logger.js';
 import { badRequest } from './helpers.js';
 
+// Points change with the customer's row locked. FOR NO KEY UPDATE is enough for
+// that. An order being placed holds on to the row it belongs to, and FOR UPDATE
+// would wait for it.
+
 function isFeatureOff(cfg, key) {
   return cfg[key] === 'false' || cfg[key] === false;
 }
@@ -76,7 +80,7 @@ export function simulateLots(ledgerRows) {
 export async function awardPointsForOrder(client, order) {
   if (!order.user_id) return null; // guest order — nobody to credit
 
-  const cfg = await getSettings();
+  const cfg = await getSettings(client);
   if (isFeatureOff(cfg, 'feature_loyalty')) return null;
 
   // Defensive idempotency guard — the caller's `WHERE payment_status <> 'paid'` guard already
@@ -101,7 +105,7 @@ export async function awardPointsForOrder(client, order) {
   if (pointsEarned <= 0) return { pointsEarned: 0 };
 
   const { rows: [user] } = await client.query(
-    `SELECT loyalty_points, loyalty_lifetime_points FROM users WHERE id = $1 FOR UPDATE`,
+    `SELECT loyalty_points, loyalty_lifetime_points FROM users WHERE id = $1 FOR NO KEY UPDATE`,
     [order.user_id]
   );
   if (!user) return null;
@@ -143,7 +147,7 @@ export async function clawbackPointsForOrder(client, orderId) {
   if (!earnRow) return null; // guest order, feature was off at award time, or 0 points earned
 
   const { rows: [user] } = await client.query(
-    `SELECT loyalty_points FROM users WHERE id = $1 FOR UPDATE`,
+    `SELECT loyalty_points FROM users WHERE id = $1 FOR NO KEY UPDATE`,
     [earnRow.user_id]
   );
   if (!user) return null;
@@ -177,12 +181,12 @@ export async function redeemPoints(client, userId, points, orderId) {
   const requested = Math.floor(Number(points) || 0);
   if (requested <= 0) return { pointsRedeemed: 0, cediValue: 0 };
 
-  const cfg = await getSettings();
+  const cfg = await getSettings(client);
   const minRedeem = Number(cfg.loyalty_min_redeem_points ?? 100);
   const redeemRate = Number(cfg.loyalty_redeem_rate_ghs ?? 0.1);
 
   const { rows: [user] } = await client.query(
-    `SELECT loyalty_points FROM users WHERE id = $1 FOR UPDATE`,
+    `SELECT loyalty_points FROM users WHERE id = $1 FOR NO KEY UPDATE`,
     [userId]
   );
   if (!user || requested > user.loyalty_points) {
@@ -218,7 +222,7 @@ export async function expirePoints() {
     try {
       await tx(async (c) => {
         const { rows: [user] } = await c.query(
-          `SELECT loyalty_points FROM users WHERE id = $1 FOR UPDATE`,
+          `SELECT loyalty_points FROM users WHERE id = $1 FOR NO KEY UPDATE`,
           [user_id]
         );
         if (!user) return;
