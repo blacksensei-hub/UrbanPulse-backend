@@ -77,6 +77,7 @@ export async function openStore(name) {
 
   // Mounted as in server.js: the webhook gets the raw body it signs.
   const app = express();
+  app.set('trust proxy', 1);
   app.use(cookieParser());
   app.use('/api/webhooks', express.raw({ type: 'application/json' }), (await import('../../src/routes/webhooks.js')).default);
   app.use(express.json());
@@ -103,15 +104,15 @@ export async function openStore(name) {
 
   // Somebody's browser: it keeps the cookies the store sets and sends them
   // back. `accessToken` is the one that signs it in. `received` is every
-  // Set-Cookie line it was sent.
-  function browser(cookies = {}) {
+  // Set-Cookie line it was sent. `ip` is the internet address it comes from.
+  function browser(cookies = {}, ip) {
     const jar = { ...cookies };
     const received = [];
     return {
       jar, received,
       async call(method, path, { headers, ...options } = {}) {
         const cookie = Object.entries(jar).map(([name, value]) => `${name}=${value}`).join('; ');
-        const res = await call(method, path, { ...options, headers: { ...headers, ...(cookie && { cookie }) } });
+        const res = await call(method, path, { ...options, headers: { ...headers, ...(cookie && { cookie }), ...(ip && { 'x-forwarded-for': ip }) } });
         received.push(...res.setCookies);
         for (const line of res.setCookies) {
           const [, name, value] = line.match(/^([^=]+)=([^;]*)/);

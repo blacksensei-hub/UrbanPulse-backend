@@ -31,6 +31,7 @@ const ENTER_EMAIL = 'Enter a valid email address.';
 const PASSWORD_LENGTH = 'Use at least 8 characters for your password.';
 const SIGN_IN_TIMED_OUT = 'Your sign-in timed out. Enter your email and password again.';
 const RESET_LINK_EXPIRED = 'This reset link has expired or was already used. Request a new one.';
+const TOO_MANY_TRIES = 'Too many attempts. Try again in 15 minutes.';
 
 function parseUserAgent(ua = '') {
   const browser = /Edg/.test(ua) ? 'Edge' : /Chrome/.test(ua) ? 'Chrome'
@@ -106,6 +107,42 @@ async function signOutOthers(userId, refreshToken) {
   );
 }
 
+// Requests about the same thing wait here for each other, until the transaction
+// ends.
+const oneAtATime = (c, what) => c.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [what]);
+
+// Logs a wrong password at sign-in. After five in 15 minutes, this address has to
+// wait before it can sign in to the account, also with the right one. Nobody else
+// has to, so a customer can't be kept out from somewhere else. Signing in, or a
+// new password, starts the count again.
+//
+// An email without an account gets the same answers. Its tries are logged with a
+// fingerprint of it, which can't be turned back into the email.
+async function limitSignIn(userId, email, right, req) {
+  const fingerprint = crypto.createHmac('sha256', process.env.JWT_SECRET).update(`sign-in:${email}`).digest('hex').slice(0, 32);
+  const wrong = userId ? 'password_bad' : `password_bad:${fingerprint}`;
+  const ip = getIp(req);
+  await tx(async (c) => {
+    await oneAtATime(c, `sign-in ${userId} ${wrong} ${ip}`);
+    // admin_logs is indexed by date only, so the 15 minutes are there twice.
+    const { rows: [{ tries }] } = await c.query(
+      `SELECT COUNT(*)::int AS tries FROM login_events tried
+       WHERE (user_id = $1 OR ($1::int IS NULL AND user_id IS NULL)) AND reason = $2 AND ip_address = $3
+         AND created_at > NOW() - INTERVAL '15 minutes'
+         AND NOT EXISTS (
+           SELECT 1 FROM login_events
+           WHERE user_id = $1 AND ip_address = $3 AND success AND created_at > tried.created_at)
+         AND NOT EXISTS (
+           SELECT 1 FROM admin_logs
+           WHERE admin_id = $1 AND action LIKE 'user.password_set%' AND created_at > tried.created_at
+             AND created_at > NOW() - INTERVAL '15 minutes')`,
+      [userId ?? null, wrong, ip]
+    );
+    if (tries >= 5) throw new HttpError(429, TOO_MANY_TRIES);
+    if (!right) await logLoginEvent(userId, req, false, wrong, c);
+  });
+}
+
 // What an account's owner proves themself with. The row stays locked until the
 // transaction ends, so tries are checked one at a time and the same code can't
 // pass twice.
@@ -128,7 +165,7 @@ function limitTries(userId, req, wrong, check) {
        WHERE user_id = $1 AND reason = $2 AND created_at > NOW() - INTERVAL '15 minutes'`,
       [userId, wrong]
     );
-    if (tries >= 5) throw new HttpError(429, 'Too many attempts. Try again in 15 minutes.');
+    if (tries >= 5) throw new HttpError(429, TOO_MANY_TRIES);
 
     const right = await check(c, user);
     if (!right) await logLoginEvent(userId, req, false, wrong, c);
@@ -369,11 +406,9 @@ router.post(
       });
     }
 
-    if (!user || user.is_blocked || !(await bcrypt.compare(password, user.password_hash))) {
-      // Log failure — avoid leaking whether the user exists
-      await logLoginEvent(user?.id ?? null, req, false, 'password_bad');
-      throw unauthorized('Wrong email or password.');
-    }
+    const right = Boolean(user) && !user.is_blocked && await bcrypt.compare(password, user.password_hash);
+    await limitSignIn(user?.id, email, right, req);
+    if (!right) throw unauthorized('Wrong email or password.');
 
     await query('UPDATE users SET last_login = NOW() WHERE id = $1', [user.id]);
 
@@ -772,14 +807,27 @@ router.post(
     if (rows[0]) {
       const token = crypto.randomBytes(32).toString('hex');
       const tokenHash = crypto.createHash('sha256').update(token).digest('hex');
-      await query(
-        `INSERT INTO refresh_tokens (user_id, token_hash, expires_at)
-         VALUES ($1,$2, NOW() + INTERVAL '1 hour')`,
-        [rows[0].id, `reset:${tokenHash}`]
-      );
+      // At most three an hour for one account. The links in them work for that
+      // long, so whoever asks for a fourth still has one to use. The answer stays
+      // the same, because it would tell whether there's an account.
+      const added = await tx(async (c) => {
+        await oneAtATime(c, `reset ${rows[0].id}`);
+        const { rowCount } = await c.query(
+          `INSERT INTO refresh_tokens (user_id, token_hash, expires_at)
+           SELECT $1::int, $2, NOW() + INTERVAL '1 hour'
+           WHERE (SELECT COUNT(*) FROM refresh_tokens WHERE user_id = $1 AND token_hash LIKE 'reset:%' AND expires_at > NOW()) < 3`,
+          [rows[0].id, `reset:${tokenHash}`]
+        );
+        return rowCount > 0;
+      });
+      if (!added) return res.json({ ok: true });
+
       const link = `${process.env.FRONTEND_URL}/reset-password?token=${token}`;
       const tpl = emailTemplates.passwordReset(link);
-      await sendEmail({ to: email, ...tpl });
+      await sendEmail({ to: email, ...tpl }).catch(async (err) => {
+        logger.error('Password reset email failed', { userId: rows[0].id, err: err.message });
+        await query('DELETE FROM refresh_tokens WHERE token_hash = $1', [`reset:${tokenHash}`]); // so it doesn't count
+      });
     }
     res.json({ ok: true });
   })

@@ -2,9 +2,10 @@
 //
 // What counts as being signed in: a finished sign-in, and nothing else the API
 // signs. With two-step sign-in on, finishing takes the password or Google, and
-// then a code. Also here: changing how an account signs in, deleting it, signing
-// other devices out, and what else has a token of its own: renewing a sign-in,
-// viewing the store as a customer, and unsubscribe links.
+// then a code. Also here: how many wrong tries and reset emails there are,
+// changing how an account signs in, deleting it, signing other devices out, and
+// what else has a token of its own: renewing a sign-in, viewing the store as a
+// customer, and unsubscribe links.
 
 import { after, before, beforeEach, describe, mock, test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -44,12 +45,13 @@ after(async () => { if (!skip) await store.close(); });
 beforeEach(async () => {
   if (skip) return;
   await store.fresh();
-  await store.db.query('DELETE FROM login_events'); // it holds the wrong codes that count
-  await fromAnotherAddress();
+  await store.db.query('DELETE FROM login_events'); // it holds the wrong tries that count
+  for (const ip of ['127.0.0.1', '::ffff:127.0.0.1']) await authLimiter.resetKey(ip);
 });
 
-// Tries are counted for each address too. This starts that count again.
-const fromAnotherAddress = () => Promise.all(['127.0.0.1', '::ffff:127.0.0.1'].map((ip) => authLimiter.resetKey(ip)));
+// A browser on another internet connection than all the others.
+let addresses = 0;
+const elsewhere = () => store.browser({}, `198.51.100.${addresses += 1}`);
 
 // The store hashes slowly on purpose. Here that would only make the tests slow.
 const quickHash = (secret) => bcrypt.hashSync(secret, 4);
@@ -61,7 +63,6 @@ async function account(name, { role = 'customer', password = PASSWORD, twoStep =
   const { id } = await store.one('INSERT INTO users (email, name, role, password_hash) VALUES ($1, $2, $3, $4) RETURNING id', [email, name, role, password && quickHash(password)]);
   const owner = { id, email, browser: store.browser() };
   await (password ? signIn : signInWithGoogle)(owner.browser, owner);
-  await fromAnotherAddress();
   if (twoStep) {
     Object.assign(owner, { secret: generateSecret(), recoveryCodes: ['RECOVER2', 'RECOVER3', 'RECOVER4'] });
     await store.db.query('UPDATE users SET totp_enabled = true, totp_secret = $1, totp_recovery_codes = $2 WHERE id = $3', [owner.secret, JSON.stringify(owner.recoveryCodes.map(quickHash)), id]);
@@ -99,15 +100,14 @@ async function firstStep(step, browser, account) {
   return body.challenge_token;
 }
 
-// Both steps, with all of an address's tries left. Answers with the status.
+// Both steps. Answers with the status.
 async function signInWithCode(owner, code, browser = store.browser()) {
-  await fromAnotherAddress();
   return (await enterCode(browser, await firstStep(signIn, browser, owner), code)).status;
 }
 
-const forgotPassword = ({ email }) => store.call('POST', '/api/auth/forgot-password', { body: { email } });
+const forgotPassword = ({ email }, browser = store) => browser.call('POST', '/api/auth/forgot-password', { body: { email } });
 const resetLinks = ({ email }) => store.mail.to(email).flatMap(({ body }) => body.match(/(?<=reset-password\?token=)\w+/) ?? []);
-const resetPassword = (token) => store.call('POST', '/api/auth/reset-password', { body: { token, password: NEW_PASSWORD } });
+const resetPassword = (token, browser = store) => browser.call('POST', '/api/auth/reset-password', { body: { token, password: NEW_PASSWORD } });
 
 const mine = (browser) => browser.call('GET', '/api/auth/me');
 const adminPage = (browser) => browser.call('GET', '/api/admin/orders');
@@ -181,25 +181,163 @@ describe('the code', { skip }, () => {
     });
   }
 
-  test('after five tries in all, there is a wait', async () => {
-    const browser = store.browser();
-    const answer = await firstStep(signIn, browser, admin);
-    for (let tries = 2; tries <= 5; tries += 1) assert.equal((await enterCode(browser, answer, 'WRONGONE')).status, 401);
-    assert.equal((await enterCode(browser, answer, codeFor(admin))).status, 429);
-    assert.deepEqual(browser.jar, {});
-  });
-
   test('five wrong ones make the account wait, from whatever address', async () => {
-    for (let wrong = 1; wrong <= 5; wrong += 1) assert.equal(await signInWithCode(customer, 'WRONGONE'), 401);
-    assert.equal(await signInWithCode(customer, codeFor(customer)), 429);
+    for (let wrong = 1; wrong <= 5; wrong += 1) assert.equal(await signInWithCode(customer, 'WRONGONE', elsewhere()), 401);
+    const browser = elsewhere();
+    assert.equal(await signInWithCode(customer, codeFor(customer), browser), 429);
+    assert.deepEqual(browser.jar, {});
     assert.equal(await signInWithCode(admin, codeFor(admin)), 200, 'only that account');
     await store.db.query("UPDATE login_events SET created_at = created_at - INTERVAL '15 minutes'");
     assert.equal(await signInWithCode(customer, codeFor(customer)), 200);
   });
 
-  test("wrong passwords don't make it wait", async () => {
-    for (let wrong = 1; wrong <= 5; wrong += 1) assert.equal((await signIn(store.browser(), customer, 'a-wrong-password')).status, 401);
+  test("wrong passwords at sign-in don't count as wrong codes", async () => {
+    const browser = elsewhere();
+    for (let wrong = 1; wrong <= 5; wrong += 1) assert.equal((await signIn(browser, customer, 'a-wrong-password')).status, 401);
     assert.equal(await signInWithCode(customer, codeFor(customer)), 200);
+  });
+});
+
+describe('wrong passwords at sign-in', { skip }, () => {
+  const guess = (browser, owner) => signIn(browser, owner, 'a-wrong-password');
+  async function fiveWrong(browser, owner) {
+    for (let wrong = 1; wrong <= 5; wrong += 1) assert.equal((await guess(browser, owner)).status, 401);
+  }
+  async function waits(browser, owner) {
+    const { status, body } = await signIn(browser, owner);
+    assert.deepEqual([status, body, browser.jar], [429, { error: 'Too many attempts. Try again in 15 minutes.' }, {}]);
+  }
+
+  test('after five, there is a wait of 15 minutes, for that account from that address', async () => {
+    const [owner, neighbour] = [await account('guessed'), await account('neighbour')];
+    const browser = elsewhere();
+    await fiveWrong(browser, owner);
+    await waits(browser, owner);
+    assert.equal((await signIn(store.browser({}, `198.51.100.${addresses}`), neighbour)).status, 200, 'not for another account');
+    assert.equal((await signIn(elsewhere(), owner)).status, 200, 'not from another address');
+    await waits(browser, owner);
+    await store.db.query("UPDATE login_events SET created_at = created_at - INTERVAL '15 minutes'");
+    assert.equal((await signIn(browser, owner)).status, 200);
+  });
+
+  const NEW_PASSWORDS = {
+    'reset by email': async (owner, browser) => {
+      await forgotPassword(owner, browser);
+      return resetPassword(resetLinks(owner)[0], browser);
+    },
+    'changed on the account page': (owner) => change(owner.browser, 'password/set', { password: NEW_PASSWORD, current_password: PASSWORD }),
+  };
+  for (const [how, renew] of Object.entries(NEW_PASSWORDS)) {
+    test(`a password ${how} ends the wait`, async () => {
+      const owner = await account(`guessed-${how.replaceAll(' ', '-')}`);
+      const browser = elsewhere();
+      await fiveWrong(browser, owner);
+      await waits(browser, owner);
+      assert.equal((await renew(owner, browser)).status, 200);
+      assert.equal((await signIn(browser, owner, NEW_PASSWORD)).status, 200);
+    });
+  }
+
+  test('signing in starts the count again', async () => {
+    const owner = await account('mistyped');
+    const browser = elsewhere();
+    for (let round = 1; round <= 2; round += 1) {
+      for (let wrong = 1; wrong <= 4; wrong += 1) assert.equal((await guess(browser, owner)).status, 401);
+      assert.equal((await signIn(browser, owner)).status, 200);
+    }
+  });
+
+  test('sent at the same moment, they all count', async () => {
+    const owner = await account('at-once');
+    const browser = elsewhere();
+    const answers = await Promise.all(Array.from({ length: 8 }, () => guess(browser, owner)));
+    assert.deepEqual(answers.map((answer) => answer.status).sort(), [401, 401, 401, 401, 401, 429, 429, 429]);
+  });
+
+  test('an email without an account gets the same answers', async () => {
+    const owner = await account('has-an-account');
+    const answersTo = async (who) => {
+      const [one, other] = [elsewhere(), elsewhere()];
+      const answers = [];
+      for (let tries = 1; tries <= 7; tries += 1) answers.push(await guess(one, who));
+      const atOnce = await Promise.all(Array.from({ length: 7 }, () => guess(other, who)));
+      return [...answers, ...atOnce.sort((a, b) => a.status - b.status)].map(({ status, body }) => [status, body]);
+    };
+    const answers = await answersTo(owner);
+    assert.deepEqual(answers.map(([status]) => status), [401, 401, 401, 401, 401, 429, 429, 401, 401, 401, 401, 401, 429, 429]);
+    assert.deepEqual(await answersTo({ email: 'nobody@example.test' }), answers);
+    assert.deepEqual(await answersTo({ email: 'nobody-else@example.test' }), answers);
+  });
+});
+
+describe('how much one address can ask', { skip }, () => {
+  const refusedRequests = async (browser, times) => {
+    for (let time = 1; time <= times; time += 1) assert.equal((await browser.call('POST', '/api/auth/login', { body: {} })).status, 400);
+  };
+
+  test('signing in right never counts', async () => {
+    const owner = await account('many-devices');
+    const browser = elsewhere();
+    for (let time = 1; time <= 8; time += 1) assert.equal((await signIn(browser, owner)).status, 200);
+  });
+
+  test('after fifty refused requests, there is a wait', async () => {
+    const owner = await account('busy-address');
+    const browser = elsewhere();
+    await refusedRequests(browser, 50);
+    const { status, body } = await signIn(browser, owner);
+    assert.deepEqual([status, body], [429, { error: 'Too many attempts. Try again in 15 minutes.' }]);
+    assert.equal((await signIn(elsewhere(), owner)).status, 200, 'only from there');
+  });
+
+  test('a new account and a reset email count towards them', async () => {
+    const owner = await account('busier-address');
+    const browser = elsewhere();
+    await refusedRequests(browser, 48);
+    const { status } = await browser.call('POST', '/api/auth/register', { body: { email: 'new-there@example.test', password: PASSWORD, name: 'Name' } });
+    assert.equal(status, 201);
+    assert.equal((await forgotPassword(owner, browser)).status, 200);
+    assert.equal((await signIn(browser, owner)).status, 429);
+  });
+});
+
+describe('the reset email', { skip }, () => {
+  const ANSWER = [200, { ok: true }]; // whether or not one goes out
+  async function ask(who, browser = elsewhere()) {
+    const { status, body } = await forgotPassword(who, browser);
+    assert.deepEqual([status, body], ANSWER);
+  }
+
+  test('goes out three times an hour at most, and the answer stays the same', async () => {
+    const owner = await account('many-resets');
+    for (let time = 1; time <= 4; time += 1) await ask(owner);
+    await ask({ email: 'nobody@example.test' });
+    assert.equal(resetLinks(owner).length, 3);
+    assert.deepEqual(store.mail.to('nobody@example.test'), []);
+    await store.db.query("UPDATE refresh_tokens SET expires_at = expires_at - INTERVAL '1 hour' WHERE user_id = $1 AND token_hash LIKE 'reset:%'", [owner.id]);
+    await ask(owner);
+    assert.equal(resetLinks(owner).length, 4, 'an hour later');
+  });
+
+  test('after the third, each link in them still works', async () => {
+    const owner = await account('still-works');
+    for (let time = 1; time <= 4; time += 1) await ask(owner);
+    assert.equal((await resetPassword(resetLinks(owner)[0])).status, 200);
+  });
+
+  test('asked for at the same moment, goes out three times', async () => {
+    const owner = await account('resets-at-once');
+    await Promise.all(Array.from({ length: 6 }, () => ask(owner)));
+    assert.equal(resetLinks(owner).length, 3);
+  });
+
+  test("doesn't count when it couldn't be sent, and the answer stays the same", async () => {
+    const owner = await account('mail-trouble');
+    store.mail.refuse = true;
+    for (let time = 1; time <= 3; time += 1) await ask(owner);
+    store.mail.refuse = false;
+    await ask(owner);
+    assert.equal(resetLinks(owner).length, 1);
   });
 });
 
@@ -340,7 +478,6 @@ describe('Google, for an address that already has an account', { skip }, () => {
   const asksForPassword = ({ status, body }, email) => assert.deepEqual([status, body.requires_password, body.email, body.user], [409, true, email, undefined]);
   // An email with a link, and a new password through that.
   async function resetByEmail(owner) {
-    await fromAnotherAddress();
     await forgotPassword(owner);
     const { status, body } = await resetPassword(resetLinks(owner).at(-1));
     assert.equal(status, 200);
@@ -369,8 +506,7 @@ describe('Google, for an address that already has an account', { skip }, () => {
   test('five wrong passwords make it wait', async () => {
     const owner = await account('first-google-guesses');
     for (let wrong = 1; wrong <= 5; wrong += 1) refused(await withGoogle(owner, NEW_PASSWORD), 'Incorrect password');
-    await fromAnotherAddress();
-    assert.equal((await withGoogle(owner, PASSWORD)).status, 429);
+    assert.equal((await withGoogle(owner, PASSWORD, elsewhere())).status, 429, 'from whatever address');
   });
 
   test('finds the account however the address is written', async () => {

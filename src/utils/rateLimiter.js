@@ -7,9 +7,16 @@ export const generalLimiter = rateLimit({
   legacyHeaders: false,
 });
 
+// Signing in, opening an account and resetting a password, per address. Many
+// customers can share one, on mobile data for example, so signing in right
+// doesn't count and there's room for the rest. The limits for one account are in
+// routes/auth.js.
 export const authLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
-  max: 5,
+  max: 50,
+  skipSuccessfulRequests: true,
+  // A new account and a reset email always count.
+  requestWasSuccessful: (req, res) => res.statusCode < 400 && !['/register', '/forgot-password'].includes(req.route?.path),
   message: { error: 'Too many attempts. Try again in 15 minutes.' },
   standardHeaders: true,
   legacyHeaders: false,
