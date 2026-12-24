@@ -15,6 +15,7 @@ import { asyncHandler } from '../utils/helpers.js';
 import { runOrderExpiryJob } from '../jobs/orderExpiry.js';
 import { runAbandonedCartJob } from '../jobs/abandonedCart.js';
 import { runLoyaltyExpireJob } from '../jobs/loyaltyExpire.js';
+import { notifyBackInStock } from '../utils/stockAlerts.js';
 
 const router = express.Router();
 
@@ -35,8 +36,16 @@ function job(path, run) {
 }
 
 // For days when nobody visits: while people shop, overdue orders are released
-// as they do (middleware/releaseOverdue.js).
-job('/expire-orders', () => runOrderExpiryJob());
+// as they do (middleware/releaseOverdue.js). Then it tells everyone who is
+// still waiting for a size that's in stock, also when an order couldn't be
+// released, and also about earlier ones whose message couldn't be sent.
+job('/expire-orders', async () => {
+  try {
+    return await runOrderExpiryJob();
+  } finally {
+    await notifyBackInStock();
+  }
+});
 
 // These two keep the switches they had under node-cron.
 job('/abandoned-cart', () => (process.env.ENABLE_CART_RECOVERY === 'true'

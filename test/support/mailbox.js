@@ -19,7 +19,7 @@ export function mailbox() {
     messages: [],    // { to, subject, body }, as they arrive
     accepted: [],    // the same, once it has said yes to them
     refuse: false,   // turns every message away
-    onMessage: null, // called with each message before it's accepted
+    onMessage: null, // called with each message before it's accepted; false turns it away
     reset() { Object.assign(mail, { sentTo: [], messages: [], accepted: [], refuse: false, onMessage: null }); },
     to: (address) => mail.messages.filter((m) => m.to === address),
   };
@@ -37,7 +37,7 @@ export function mailbox() {
         lines = null;
         mail.sentTo.push(to);
         mail.messages.push(message);
-        await mail.onMessage?.(message);
+        if (await mail.onMessage?.(message) === false) return void say('451 try again later');
         // Slow enough for two runs to overlap.
         setTimeout(() => { mail.accepted.push(message); say('250 accepted'); }, 50);
       } else if (/^RCPT TO:/i.test(line)) {
