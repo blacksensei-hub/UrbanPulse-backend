@@ -148,8 +148,15 @@ One rule in `src/utils/emailAddress.js` says when two addresses are the same: ca
 - **Wrong passwords at sign-in:** after five in 15 minutes, for one account from one internet address, that address has to wait before it can sign in to that account. Nobody else does. Signing in, or a new password, starts the count again. An email without an account gets the same answers.
 - **Reset emails:** asking for one works three times an hour for one account. The links in them work for that long, and the answer is the same whether or not one went out. An admin can still send one from the customer's page.
 - **One internet address as a whole** has to wait after 50 refused requests in 15 minutes. Customers on mobile data often share one, so signing in right doesn't count. Opening an account and asking for a reset email do.
+- **Everything else** has a limit per internet address too, with room for a crowd that shares it:
 
-The first two are counted in the database (`src/routes/auth.js`). The last is counted in memory by each running copy of the API (`src/utils/rateLimiter.js`), so it isn't exact on Vercel.
+| What | Limit for one address |
+|------|-----------------------|
+| All requests together | 1,200 a minute, which is some 240 pages |
+| Tracking an order | 50 tries that find nothing in 15 minutes. Those that find an order don't count |
+| Joining the drop list, or asking to be told when a size is back | 100 each in 10 minutes |
+
+The first two are counted in the database (`src/routes/auth.js`). The others are counted in memory by each running copy of the API (`src/utils/rateLimiter.js`), so they aren't exact on Vercel.
 
 ## Who can open an order
 
@@ -202,6 +209,7 @@ The tests go through the real routes. Among them:
 - `sign-in.test.js`: signing in with a password or Google, with and without two-factor sign-in, finding an account however its email address is written, how many wrong tries there are, what counts as being signed in, and what it takes to change how an account signs in or to delete it
 - `bag.test.js`: whose bag it is after a pause, when a sign-in has ended, and when a guest signs in
 - `order-access.test.js`: who can open an order, get its receipt, pay for it or return it, and coming back from Paystack
+- `request-limits.test.js`: how many customers can use the store from one internet address, and when a script is stopped
 - `order-expiry.test.js` and `money-back.test.js`: releasing unpaid orders, and refunds of every kind
 - `checkout-rush.test.js`: many people buying the same things at once, also while a refund, a return or a late payment changes the same stock
 - `admin-orders.test.js` and `admin-new-order.test.js`: every way an admin can change or place an order, what each gives back, and what the customer is told
