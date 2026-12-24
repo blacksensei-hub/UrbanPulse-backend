@@ -2,7 +2,7 @@
 //
 // What counts as being signed in: a finished sign-in, and nothing else the API
 // signs. With two-step sign-in on, finishing takes the password or Google, and
-// then a code. Also here: changing the password or two-step sign-in, signing
+// then a code. Also here: changing how an account signs in, deleting it, signing
 // other devices out, and what else has a token of its own: renewing a sign-in,
 // viewing the store as a customer, and unsubscribe links.
 
@@ -76,15 +76,17 @@ function codeFor({ secret }) {
 const signIn = (browser, { email }, password = PASSWORD) => browser.call('POST', '/api/auth/login', { body: { email, password } });
 const enterCode = (browser, challenge_token, code) => browser.call('POST', '/api/auth/login/verify-totp', { body: { challenge_token, code } });
 
-async function signInWithGoogle(browser, { id, email }) {
+// Somebody picks their Google account, and the store asks Google whose it is.
+async function pickGoogle(browser, path, { id, email }, proof) {
   const payload = { sub: `google-${id}`, email, email_verified: true, name: 'Name On Google' };
   const google = mock.method(OAuth2Client.prototype, 'verifyIdToken', async () => ({ getPayload: () => payload }));
   try {
-    return await browser.call('POST', '/api/auth/google', { body: { id_token: 'from-google' } });
+    return await browser.call('POST', path, { body: { id_token: 'from-google', ...proof } });
   } finally {
     google.mock.restore();
   }
 }
+const signInWithGoogle = (browser, account) => pickGoogle(browser, '/api/auth/google', account);
 
 // The first step of each way to sign in. Its answer goes back with the code.
 const FIRST_STEPS = { 'the password': signIn, Google: signInWithGoogle };
@@ -270,6 +272,60 @@ describe('changing the password or two-step sign-in', { skip }, () => {
     assert.equal((await change(owner.browser, 'totp/disable', { code: codeFor(owner) })).status, 429);
     const browser = store.browser();
     assert.equal((await enterCode(browser, await firstStep(signInWithGoogle, browser, owner), codeFor(owner))).status, 429);
+  });
+});
+
+describe('Google sign-in, and deleting an account', { skip }, () => {
+  const link = (browser, google, proof) => pickGoogle(browser, '/api/auth/google/link', google, proof);
+  const unlink = (browser, body) => browser.call('DELETE', '/api/auth/google/link', { body });
+  const remove = (browser, body) => browser.call('POST', '/api/auth/me/delete-account', { body });
+  const linked = async ({ id }) => (await store.one('SELECT google_id FROM users WHERE id = $1', [id])).google_id;
+
+  test('linking Google takes the password', async () => {
+    const owner = await account('linking');
+    const google = { id: 'other-address', email: 'other-address@example.test' };
+    refused(await link(owner.browser, google), 'Enter your current password.');
+    refused(await link(owner.browser, google, { password: NEW_PASSWORD }), 'Incorrect password');
+    assert.equal(await linked(owner), null);
+    assert.equal((await link(owner.browser, google, { password: PASSWORD })).status, 200);
+    assert.equal((await signInWithGoogle(store.browser(), google)).body.user.id, owner.id);
+  });
+
+  test('the linked one stays until it is removed', async () => {
+    const owner = await account('linked', { password: null });
+    const { status, body } = await link(owner.browser, { id: 'second', email: 'second@example.test' });
+    assert.deepEqual([status, body.error], [409, 'Another Google account is linked. Remove it first.']);
+    assert.equal((await signInWithGoogle(store.browser(), owner)).body.user.id, owner.id);
+    assert.equal((await link(owner.browser, owner)).status, 200, 'the same one again');
+  });
+
+  test('removing Google takes the password, so there has to be one', async () => {
+    const owner = await account('unlinking', { password: null });
+    assert.match((await unlink(owner.browser)).body.message, /^Set a password first/);
+    assert.equal((await change(owner.browser, 'password/set', { password: PASSWORD })).status, 200);
+    refused(await unlink(owner.browser), 'Enter your current password.');
+    refused(await unlink(owner.browser, { password: NEW_PASSWORD }), 'Incorrect password');
+    assert.equal(await linked(owner), `google-${owner.id}`);
+    assert.equal((await unlink(owner.browser, { password: PASSWORD })).status, 200);
+    assert.equal(await linked(owner), null);
+  });
+
+  test('deleting an account takes the password too', async () => {
+    const owner = await account('deleting', { password: null });
+    assert.match((await remove(owner.browser)).body.message, /^Set a password first/);
+    assert.equal((await change(owner.browser, 'password/set', { password: PASSWORD })).status, 200);
+    refused(await remove(owner.browser), 'Enter your current password.');
+    refused(await remove(owner.browser, { password: NEW_PASSWORD }), 'Incorrect password');
+    assert.equal((await signIn(store.browser(), owner)).status, 200, 'still there');
+    assert.equal((await remove(owner.browser, { password: PASSWORD })).status, 200);
+    assert.equal((await signIn(store.browser(), owner)).status, 401);
+  });
+
+  test('wrong passwords count towards the same five everywhere', async () => {
+    const owner = await account('everywhere');
+    const tries = [(body) => link(owner.browser, owner, body), (body) => unlink(owner.browser, body), (body) => remove(owner.browser, body)];
+    for (const wrong of [...tries, ...tries].slice(0, 5)) refused(await wrong({ password: NEW_PASSWORD }), 'Incorrect password');
+    for (const right of tries) assert.equal((await right({ password: PASSWORD })).status, 429);
   });
 });
 
