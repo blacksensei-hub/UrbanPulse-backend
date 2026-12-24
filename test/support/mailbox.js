@@ -16,10 +16,11 @@ const decode = (raw) => Buffer.from(
 export function mailbox() {
   const mail = {
     sentTo: [],      // one address per message
-    messages: [],    // { to, subject, body }
+    messages: [],    // { to, subject, body }, as they arrive
+    accepted: [],    // the same, once it has said yes to them
     refuse: false,   // turns every message away
     onMessage: null, // called with each message before it's accepted
-    reset() { Object.assign(mail, { sentTo: [], messages: [], refuse: false, onMessage: null }); },
+    reset() { Object.assign(mail, { sentTo: [], messages: [], accepted: [], refuse: false, onMessage: null }); },
     to: (address) => mail.messages.filter((m) => m.to === address),
   };
 
@@ -36,7 +37,8 @@ export function mailbox() {
         mail.sentTo.push(to);
         mail.messages.push(message);
         await mail.onMessage?.(message);
-        setTimeout(say, 50, '250 accepted'); // slow enough for two runs to overlap
+        // Slow enough for two runs to overlap.
+        setTimeout(() => { mail.accepted.push(message); say('250 accepted'); }, 50);
       } else if (/^RCPT TO:/i.test(line)) {
         to = line.match(/<(.+)>/)[1];
         say(mail.refuse ? '451 try again later' : '250 ok');

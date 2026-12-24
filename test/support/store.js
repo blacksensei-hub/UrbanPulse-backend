@@ -2,14 +2,15 @@
 //
 // The store as an admin works on it, for a test file: the real routes on a
 // throwaway database, with stand-ins for what's outside it. Paystack makes
-// payment links (or refuses to), and the mail server and the SMS service keep
-// what they were asked to send.
+// payment links (or refuses to) and accepts refunds, and the mail server and
+// the SMS service keep what they were asked to send.
 
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 
 import { createTestDatabase, dropTestDatabase } from './testdb.js';
 import { mailbox } from './mailbox.js';
+import { onVercel } from './vercel.js';
 
 const SECRET = 'sk_test_local_only';
 const CRON = 'cron-secret-for-tests';
@@ -26,6 +27,7 @@ export async function openStore(name) {
     NODE_ENV: 'test',
     LOG_LEVEL: 'error',
     JWT_SECRET: 'test-only-jwt-secret',
+    JWT_REFRESH_SECRET: 'test-only-refresh-secret',
     PAYSTACK_SECRET_KEY: SECRET,
     CRON_SECRET: CRON,
     SMTP_HOST: '127.0.0.1',
@@ -57,6 +59,7 @@ export async function openStore(name) {
       sms.sent.push({ to: recipients[0], message });
       return Response.json({ status: 'success' });
     }
+    if (u === 'https://api.paystack.co/refund') return Response.json({ status: true, data: { status: 'pending' } });
     if (new URL(u).hostname !== '127.0.0.1') throw new Error(`Unexpected outside call: ${u}`);
     return realFetch(url, options);
   };
@@ -67,7 +70,7 @@ export async function openStore(name) {
   const { pool: db } = await import('../../src/db/index.js');
   const { signAccess } = await import('../../src/middleware/auth.js');
   const { invalidateSettings } = await import('../../src/utils/settingsCache.js');
-  const { adminLimiter } = await import('../../src/utils/rateLimiter.js');
+  const { adminLimiter, authLimiter } = await import('../../src/utils/rateLimiter.js');
   const { errorHandler } = await import('../../src/middleware/errorHandler.js');
 
   // Mounted as in server.js: the webhook gets the raw body it signs.
@@ -79,8 +82,10 @@ export async function openStore(name) {
   app.use('/api/auth', (await import('../../src/routes/auth.js')).default);
   app.use('/api/admin', (await import('../../src/routes/admin.js')).default);
   app.use('/api/cron', (await import('../../src/routes/cron.js')).default);
+  app.use('/api/returns', (await import('../../src/routes/returns.js')).default);
   app.use(errorHandler);
-  const server = app.listen(0, '127.0.0.1');
+  const { server, paused } = onVercel(app);
+  server.listen(0, '127.0.0.1');
   await new Promise((resolve) => server.once('listening', resolve));
   const base = `http://127.0.0.1:${server.address().port}`;
 
@@ -198,7 +203,10 @@ export async function openStore(name) {
         await db.query('INSERT INTO site_settings (key, value) VALUES ($1, $2::jsonb)', [key, JSON.stringify(value)]);
       }
       invalidateSettings();
+      for (const ip of ['127.0.0.1', '::ffff:127.0.0.1']) await authLimiter.resetKey(ip);
     },
+
+    paused, // when Vercel would pause the app: see vercel.js
 
     async close() {
       server.close();

@@ -10,7 +10,7 @@ import { requireAuth, requireAdmin } from '../middleware/auth.js';
 import { GENERIC_ERROR } from '../middleware/errorHandler.js';
 import { adminLimiter } from '../utils/rateLimiter.js';
 import { logAdminAction } from '../utils/adminLog.js';
-import { sendEmail, emailTemplates } from '../utils/email.js';
+import { sendEmail, emailInBackground, emailTemplates } from '../utils/email.js';
 import { sendSMS } from '../utils/sms.js';
 import { refundTransaction } from '../utils/paystackHelper.js';
 import { checkAndQualifyReferral, generateReferralCode } from '../utils/referral.js';
@@ -929,8 +929,7 @@ router.post('/orders/:id/refund', asyncHandler(async (req, res) => {
   const email = order.email || order.shipping_address?.email;
   if (email) {
     const tpl = emailTemplates.refunded?.(updated);
-    if (tpl) sendEmail({ to: email, ...tpl })
-      .catch((err) => logger.error('Refund email failed', { orderId: order.id, err: err.message }));
+    if (tpl) emailInBackground({ to: email, ...tpl }, 'Refund email failed', { orderId: order.id });
   }
 
   res.json(updated);
@@ -1318,8 +1317,8 @@ router.post('/returns/:id/approve', asyncHandler(async (req, res) => {
 
   const { rows: [customer] } = await query('SELECT email, name FROM users WHERE id = $1', [ret.user_id]);
   if (customer?.email) {
-    sendEmail({ to: customer.email, ...emailTemplates.returnApproved(updated) })
-      .catch((err) => logger.error('Return-approved email failed', { returnId: ret.id, rma: ret.rma_number, err: err.message }));
+    emailInBackground({ to: customer.email, ...emailTemplates.returnApproved(updated) },
+      'Return-approved email failed', { returnId: ret.id, rma: ret.rma_number });
   }
 
   res.json(updated);
@@ -1466,8 +1465,8 @@ router.post('/returns/:id/refund', asyncHandler(async (req, res) => {
 
   const { rows: [customer] } = await query('SELECT email, name FROM users WHERE id = $1', [ret.user_id]);
   if (customer?.email) {
-    sendEmail({ to: customer.email, ...emailTemplates.returnRefunded(updatedReturn, amount) })
-      .catch((err) => logger.error('Return-refunded email failed', { returnId: ret.id, rma: ret.rma_number, err: err.message }));
+    emailInBackground({ to: customer.email, ...emailTemplates.returnRefunded(updatedReturn, amount) },
+      'Return-refunded email failed', { returnId: ret.id, rma: ret.rma_number });
   }
 
   res.json(updatedReturn);

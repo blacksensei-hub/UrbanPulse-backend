@@ -9,7 +9,7 @@ import { query, tx } from '../db/index.js';
 import { asyncHandler, badRequest, unauthorized, HttpError } from '../utils/helpers.js';
 import { signAccess, signRefresh, requireAuth, COOKIE_OPTS, viewAsMiddleware, rejectViewAsWrites } from '../middleware/auth.js';
 import { authLimiter, dataExportLimiter } from '../utils/rateLimiter.js';
-import { sendEmail, emailTemplates } from '../utils/email.js';
+import { sendEmail, emailInBackground, emailTemplates } from '../utils/email.js';
 import { generateReferralCode } from '../utils/referral.js';
 import { logAdminAction } from '../utils/adminLog.js';
 import { verifyGoogleIdToken } from '../utils/googleAuth.js';
@@ -101,10 +101,10 @@ async function isNewDevice(userId, req) {
   return rows.length === 0;
 }
 
-async function sendNewDeviceAlert(user, req) {
+function sendNewDeviceAlert(user, req) {
   const ip = getIp(req);
   const device = parseUserAgent(req.headers['user-agent']);
-  sendEmail({
+  emailInBackground({
     to: user.email,
     ...emailTemplates.loginAlert({
       name: user.name,
@@ -112,10 +112,15 @@ async function sendNewDeviceAlert(user, req) {
       ip: anonymizeIp(ip),
       time: new Date().toISOString(),
     }),
-  }).catch((err) => logger.error('New-device alert email failed', { userId: user.id, err: err.message }));
+  }, 'New-device alert email failed', { userId: user.id });
 }
 
-async function finishLogin(user, req, res) {
+async function finishLogin(user, req, res, reason, { alert = true } = {}) {
+  // Checked before this sign-in is recorded: afterwards it would find itself,
+  // and no device would ever be new.
+  const newDevice = alert && await isNewDevice(user.id, req);
+  await logLoginEvent(user.id, req, true, reason);
+
   const access = signAccess(user);
   const refresh = signRefresh(user);
   const refreshHash = crypto.createHash('sha256').update(refresh).digest('hex');
@@ -127,9 +132,7 @@ async function finishLogin(user, req, res) {
   );
   await createSession(user.id, refresh, req);
 
-  if (await isNewDevice(user.id, req)) {
-    await sendNewDeviceAlert(user, req);
-  }
+  if (newDevice) sendNewDeviceAlert(user, req);
 
   res
     .cookie('accessToken', access, { ...COOKIE_OPTS, maxAge: 15 * 60 * 1000 })
@@ -268,8 +271,7 @@ router.post(
     await query('UPDATE users SET last_login = NOW() WHERE id = $1', [user.id]);
 
     if (!user.totp_enabled) {
-      await logLoginEvent(user.id, req, true, 'password_ok');
-      await finishLogin(user, req, res);
+      await finishLogin(user, req, res, 'password_ok');
       return res.json({ user: userPayload(user) });
     }
 
@@ -339,8 +341,7 @@ router.post('/login/verify-totp', authLimiter, asyncHandler(async (req, res) => 
     reason = 'recovery_used';
   }
 
-  await logLoginEvent(user.id, req, true, reason);
-  await finishLogin(user, req, res);
+  await finishLogin(user, req, res, reason);
 
   res.json({ user: userPayload(user) });
 }));
@@ -372,6 +373,7 @@ router.post('/google', authLimiter, asyncHandler(async (req, res) => {
      FROM users WHERE google_id = $1`,
     [googleSub]
   );
+  const returning = Boolean(user);
 
   if (!user) {
     // b) Look up by email
@@ -409,7 +411,7 @@ router.post('/google', authLimiter, asyncHandler(async (req, res) => {
       );
       await logAdminAction(byEmail.id, 'user.google_linked', { email }, ip);
       // Notify user of the new sign-in link
-      sendEmail({
+      emailInBackground({
         to: linked.email,
         ...emailTemplates.loginAlert({
           name: linked.name,
@@ -417,7 +419,7 @@ router.post('/google', authLimiter, asyncHandler(async (req, res) => {
           ip: anonymizeIp(ip),
           time: new Date().toISOString(),
         }),
-      }).catch((err) => logger.error('Google-link alert email failed', { userId: linked.id, err: err.message }));
+      }, 'Google-link alert email failed', { userId: linked.id });
       user = linked;
     } else {
       // New user — create account
@@ -461,9 +463,9 @@ router.post('/google', authLimiter, asyncHandler(async (req, res) => {
     return res.json({ requires_totp: true, challenge_token: challengeToken });
   }
 
-  // g) Mint tokens
-  await logLoginEvent(user.id, req, true, 'google_ok');
-  await finishLogin(user, req, res);
+  // g) Mint tokens. No new-device email for an account that's just been created,
+  // or just linked: linking sent the same email above.
+  await finishLogin(user, req, res, 'google_ok', { alert: returning });
   await query('UPDATE users SET last_login = NOW() WHERE id = $1', [user.id]);
 
   res.json({ user: userPayload(user), requires_totp: false });
@@ -1013,8 +1015,8 @@ router.post('/me/delete-account', requireAuth, ...rejectViewAsWrites, asyncHandl
   });
 
   await logAdminAction(req.user.id, 'user.account_deleted', {}, ip);
-  sendEmail({ to: originalEmail, ...emailTemplates.accountDeleted(u.name) })
-    .catch((err) => logger.error('Account-deleted email failed', { userId: req.user.id, err: err.message }));
+  emailInBackground({ to: originalEmail, ...emailTemplates.accountDeleted(u.name) },
+    'Account-deleted email failed', { userId: req.user.id });
 
   res.clearCookie('accessToken', COOKIE_OPTS).clearCookie('refreshToken', COOKIE_OPTS).json({ ok: true, message: 'Account deleted.' });
 }));

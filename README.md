@@ -36,7 +36,7 @@ Node.js and Express on PostgreSQL (`pg`). The API also uses:
 
 ## Running it locally
 
-You need Node.js 18 or later and PostgreSQL.
+You need Node.js 20 or later and PostgreSQL.
 
 ```bash
 npm install
@@ -123,6 +123,15 @@ The status menu, the bulk buttons, Edit order, Force status and the cash-on-deli
 
 New order and Edit order take and return stock the way checkout does (`src/utils/orderItems.js`). Edit order won't change what a paid order cost unless the new total is typed in, or the total of an unpaid order whose payment page is already open.
 
+## Sending an email
+
+An email goes out once the change it's about is saved. There are two ways to send one (`src/utils/email.js`):
+
+- **`await sendEmail(...)`** holds the answer until the email has gone.
+- **`emailInBackground(...)`** answers straight away, for when nobody should wait, such as signing in. Vercel pauses the app once it has answered, so this asks it to wait until the email has gone. An email that fails is only logged.
+
+Without either, the email may never leave: Vercel can pause the app halfway through sending it.
+
 ## Finding payments that went astray
 
 `node scripts-find-unpaid-payments.mjs` lists two kinds of Paystack order from before the October 2026 checkout fixes:
@@ -143,6 +152,7 @@ The tests go through the real routes. Among them:
 - `order-expiry.test.js` and `money-back.test.js`: releasing unpaid orders, and refunds of every kind
 - `admin-orders.test.js` and `admin-new-order.test.js`: every way an admin can change or place an order, what each gives back, and what the customer is told
 - `abandoned-cart.test.js`: who gets the email about a bag left behind, and that checkout accepts the code in it
+- `emails-after-answering.test.js`: the emails nobody waits for still go out when Vercel pauses the app, and which sign-ins get one
 
 Each test file builds a throwaway database from `sql/schema.sql` and drops it afterwards. Paystack, the mail server and the SMS service are replaced by stand-ins. The tests run only when `TEST_DATABASE_URL` points at a PostgreSQL server on this machine; they refuse any other host, so they can't reach the live database:
 

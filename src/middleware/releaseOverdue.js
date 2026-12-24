@@ -13,6 +13,7 @@
 // would keep its rows locked. Requests that arrive meanwhile share the same
 // look. Whatever goes wrong with it, shopping carries on.
 import { setTimeout as sleep } from 'node:timers/promises';
+import { waitUntil } from '@vercel/functions';
 import { runOrderExpiryJob, AT_ONCE } from '../jobs/orderExpiry.js';
 import { logger } from '../utils/logger.js';
 
@@ -43,7 +44,11 @@ export function lookAgain() {
 
 export async function releaseOverdueOrders(_req, _res, next) {
   if (!looking && Date.now() >= nextLook) {
-    looking = Promise.race([look(), sleep(LONGEST_WAIT_MS, null, { ref: false })])
+    const looked = look();
+    // Keeps Vercel from pausing a look that outlasts the wait, which may still
+    // be sending a customer their confirmation.
+    waitUntil(looked);
+    looking = Promise.race([looked, sleep(LONGEST_WAIT_MS, null, { ref: false })])
       .finally(() => { looking = null; });
   }
   if (looking) await looking;

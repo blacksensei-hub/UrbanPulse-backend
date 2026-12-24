@@ -1,4 +1,5 @@
 import nodemailer from 'nodemailer';
+import { waitUntil } from '@vercel/functions';
 import { logger } from './logger.js';
 import { getSettings } from './settingsCache.js';
 import { whatsappDigits } from './phone.js';
@@ -255,6 +256,15 @@ export async function sendEmail({ to, subject, html, text, headers }) {
     ...(headers ? { headers } : {}),
   });
   return true;
+}
+
+// Sends an email without making the customer wait for it. If it fails, that's
+// logged as `failure` with `details`, and the customer isn't told. Call it once
+// the change is saved and before answering: Vercel pauses the app as soon as it
+// has answered, and waitUntil keeps it running until the email has gone. On any
+// other host the app keeps running anyway, and waitUntil does nothing.
+export function emailInBackground(message, failure, details) {
+  waitUntil(sendEmail(message).catch((err) => logger.error(failure, { ...details, err: err.message })));
 }
 
 export const emailTemplates = {

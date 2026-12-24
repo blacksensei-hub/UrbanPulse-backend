@@ -3,8 +3,7 @@ import { query, tx } from '../db/index.js';
 import { asyncHandler, badRequest, notFound, buildRMANumber } from '../utils/helpers.js';
 import { requireAuth } from '../middleware/auth.js';
 import { canReturnOrder } from '../utils/returns.js';
-import { sendEmail, emailTemplates } from '../utils/email.js';
-import { logger } from '../utils/logger.js';
+import { emailInBackground, emailTemplates } from '../utils/email.js';
 
 const router = express.Router();
 
@@ -99,10 +98,8 @@ router.post('/', requireAuth, asyncHandler(async (req, res) => {
   // Notify admin (non-blocking)
   const adminEmail = process.env.ADMIN_EMAIL || process.env.SMTP_FROM;
   if (adminEmail) {
-    sendEmail({
-      to: adminEmail,
-      ...emailTemplates.returnRequested(returnRecord, req.user.name),
-    }).catch((err) => logger.error('Return-requested admin notification email failed', { returnId: returnRecord.id, err: err.message }));
+    emailInBackground({ to: adminEmail, ...emailTemplates.returnRequested(returnRecord, req.user.name) },
+      'Return-requested admin notification email failed', { returnId: returnRecord.id });
   }
 
   res.status(201).json(returnRecord);
