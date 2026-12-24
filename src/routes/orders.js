@@ -9,61 +9,8 @@ import { getSettings } from '../utils/settingsCache.js';
 import { redeemPoints } from '../utils/loyalty.js';
 import { logger } from '../utils/logger.js';
 import { shippingFor, bundleDiscount, orderTotals } from '../utils/pricing.js';
+import { resolveCoupon } from '../utils/coupons.js';
 import { lookupLimiter } from '../utils/rateLimiter.js';
-
-async function resolveCoupon(queryFn, coupon_code, { subtotal, shipping, userId, email }) {
-  const cp = await queryFn.query(
-    `SELECT id, type, value, min_order_amount, usage_limit, used_count,
-            valid_from, valid_until, is_active, first_order_only,
-            starts_at, buy_x, get_y
-     FROM coupons WHERE UPPER(code) = UPPER($1)`,
-    [coupon_code]
-  );
-  const cpRow = cp.rows[0];
-  if (!cpRow)                throw badRequest('Invalid coupon code');
-  if (!cpRow.is_active)      throw badRequest('Coupon is not active');
-  if (cpRow.starts_at && new Date(cpRow.starts_at) > new Date())
-                             throw badRequest('Coupon is not yet valid');
-  if (cpRow.valid_from && new Date(cpRow.valid_from) > new Date())
-                             throw badRequest('Coupon is not yet valid');
-  if (cpRow.valid_until && new Date(cpRow.valid_until) < new Date())
-                             throw badRequest('Coupon has expired');
-  if (cpRow.usage_limit && cpRow.used_count >= cpRow.usage_limit)
-                             throw badRequest('Coupon usage limit reached');
-  if (subtotal < Number(cpRow.min_order_amount)) {
-    const min = Number(cpRow.min_order_amount).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
-    throw badRequest(`This code needs an order of GH₵ ${min} or more.`);
-  }
-  // An earlier order is one that went through: paid (or since refunded), or
-  // cash on delivery not cancelled. A payment abandoned at Paystack doesn't
-  // count. Guests are matched by email, as are customers who once ordered
-  // as a guest, so a first-order coupon can't be reused by staying signed out.
-  if (cpRow.first_order_only && (userId || email)) {
-    const prev = await queryFn.query(
-      `SELECT id FROM orders
-        WHERE (user_id = $1 OR LOWER(email) = LOWER($2))
-          AND (payment_status IN ('paid', 'refunded')
-               OR (payment_method = 'cod' AND status <> 'cancelled'))
-        LIMIT 1`,
-      [userId ?? null, email ?? null]
-    );
-    if (prev.rows.length > 0) throw badRequest('Coupon is valid for first orders only');
-  }
-
-  let discount = 0;
-  let label = '';
-  if (cpRow.type === 'percentage') {
-    discount = +(subtotal * Number(cpRow.value) / 100).toFixed(2);
-    label = `${cpRow.value}% off`;
-  } else if (cpRow.type === 'fixed') {
-    discount = Math.min(Number(cpRow.value), subtotal);
-    label = `GH₵ ${Number(cpRow.value).toFixed(2)} off`;
-  } else if (cpRow.type === 'free_shipping') {
-    discount = shipping;
-    label = 'Free shipping applied';
-  }
-  return { discount, couponId: cpRow.id, type: cpRow.type, value: cpRow.value, label };
-}
 
 const featureDisabled = () => Object.assign(new Error('This feature is currently disabled'), { status: 503 });
 

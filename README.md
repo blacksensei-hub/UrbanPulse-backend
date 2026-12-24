@@ -108,7 +108,7 @@ Vercel also runs three jobs once a day (`vercel.json`). Times are in UTC, which 
 |---|---|---|
 | `loyalty-expire` | 03:00 | Expires old loyalty points, if `ENABLE_LOYALTY_EXPIRY` is on |
 | `expire-orders` | 05:00 | Releases overdue orders on days when nobody visits |
-| `abandoned-cart` | 10:00 | Emails customers about bags left for 3 to 72 hours, once each, if `ENABLE_CART_RECOVERY` is on |
+| `abandoned-cart` | 10:00 | Emails customers about bags left for 3 to 72 hours, once each, with the newest discount code they can use, if `ENABLE_CART_RECOVERY` is on |
 
 To run one by hand on GitHub: Actions → run a scheduled job → Run workflow. It needs a repository secret named `CRON_SECRET`, with the same value as on Vercel.
 
