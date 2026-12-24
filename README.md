@@ -102,13 +102,14 @@ Placing an order takes its stock, store credit, points and coupon use straight a
 - **As people shop.** Before answering a request about products, the bag, orders or the wishlist, the API releases any overdue orders, looking at most every 2 minutes (`src/middleware/releaseOverdue.js`). An abandoned order can't keep an item sold out, whatever happens to the timer below.
 - **Paystack is asked first.** An order that was paid after all is confirmed instead, and one Paystack says is still being paid gets up to a day. If Paystack can't be reached, the order keeps its stock until it can.
 - **A payment that arrives late** brings the order back if its stock is still there. If not, it's refunded.
+- **People waiting for a size** that comes free this way are told, by email or SMS, just as when an admin restocks it (`src/utils/stockAlerts.js`). The shopper's request doesn't wait for that. A message that can't be sent is tried again after the next change, at the latest by the daily job.
 
 Vercel also runs three jobs once a day (`vercel.json`). Times are in UTC, which is Ghana time, and on Vercel's free plan a job starts at any minute within its hour.
 
 | Job | When | What it does |
 |---|---|---|
 | `loyalty-expire` | 03:00 | Expires old loyalty points, if `ENABLE_LOYALTY_EXPIRY` is on |
-| `expire-orders` | 05:00 | Releases overdue orders on days when nobody visits |
+| `expire-orders` | 05:00 | Releases overdue orders on days when nobody visits, and tells anyone still waiting for a size that's in stock |
 | `abandoned-cart` | 10:00 | Emails customers about bags left for 3 to 72 hours, once each, with the newest discount code they can use, if `ENABLE_CART_RECOVERY` is on |
 
 To run one by hand on GitHub: Actions → run a scheduled job → Run workflow. It needs a repository secret named `CRON_SECRET`, with the same value as on Vercel.
@@ -152,6 +153,7 @@ The tests go through the real routes. Among them:
 - `order-expiry.test.js` and `money-back.test.js`: releasing unpaid orders, and refunds of every kind
 - `admin-orders.test.js` and `admin-new-order.test.js`: every way an admin can change or place an order, what each gives back, and what the customer is told
 - `abandoned-cart.test.js`: who gets the email about a bag left behind, and that checkout accepts the code in it
+- `back-in-stock.test.js`: who is told that a size is back when an unpaid order frees it, once, without a shopper waiting for it
 - `emails-after-answering.test.js`: the emails nobody waits for still go out when Vercel pauses the app, and which sign-ins get one
 
 Each test file builds a throwaway database from `sql/schema.sql` and drops it afterwards. Paystack, the mail server and the SMS service are replaced by stand-ins. The tests run only when `TEST_DATABASE_URL` points at a PostgreSQL server on this machine; they refuse any other host, so they can't reach the live database:

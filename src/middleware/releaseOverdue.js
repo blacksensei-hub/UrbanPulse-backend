@@ -12,10 +12,14 @@
 // can freeze a function once it has answered, and a release frozen halfway
 // would keep its rows locked. Requests that arrive meanwhile share the same
 // look. Whatever goes wrong with it, shopping carries on.
+//
+// If stock came free, whoever asked to be told about it is told. No request
+// waits for that.
 import { setTimeout as sleep } from 'node:timers/promises';
 import { waitUntil } from '@vercel/functions';
 import { runOrderExpiryJob, AT_ONCE } from '../jobs/orderExpiry.js';
 import { logger } from '../utils/logger.js';
+import { notifyBackInStock } from '../utils/stockAlerts.js';
 
 const LOOK_EVERY_MS = 2 * 60_000;
 const PAYSTACK_TIMEOUT_MS = 2500;
@@ -26,14 +30,25 @@ const LONGEST_WAIT_MS = 10_000;
 let nextLook = 0;
 let looking = null;
 
+// Returns whether stock may have come free.
 async function look() {
   nextLook = Date.now() + LOOK_EVERY_MS;
   try {
     const { checked, expired, confirmed } = await runOrderExpiryJob({ limit: AT_ONCE, paystackTimeoutMs: PAYSTACK_TIMEOUT_MS });
     // More may be waiting, as after a busy drop: the next request carries on.
     if (checked === AT_ONCE && expired + confirmed > 0) lookAgain();
+    return expired > 0;
   } catch (err) {
     logger.error('Releasing overdue orders failed', { err: err.message });
+    return true; // one failed, but the others may have been released
+  }
+}
+
+async function tellWhoWaits() {
+  try {
+    await notifyBackInStock();
+  } catch (err) {
+    logger.error('Back-in-stock check after a release failed', { err: err.message });
   }
 }
 
@@ -45,9 +60,9 @@ export function lookAgain() {
 export async function releaseOverdueOrders(_req, _res, next) {
   if (!looking && Date.now() >= nextLook) {
     const looked = look();
-    // Keeps Vercel from pausing a look that outlasts the wait, which may still
-    // be sending a customer their confirmation.
-    waitUntil(looked);
+    // Keeps Vercel from pausing what outlasts the wait: a look that's still
+    // sending a customer their confirmation, and the messages after it.
+    waitUntil(looked.then((freed) => freed && tellWhoWaits()));
     looking = Promise.race([looked, sleep(LONGEST_WAIT_MS, null, { ref: false })])
       .finally(() => { looking = null; });
   }
