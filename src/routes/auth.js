@@ -9,7 +9,7 @@ import { pool, query, tx } from '../db/index.js';
 import { asyncHandler, badRequest, unauthorized, HttpError } from '../utils/helpers.js';
 import { signAccess, signRefresh, requireAuth, COOKIE_OPTS, viewAsMiddleware, rejectViewAsWrites } from '../middleware/auth.js';
 import { authLimiter, dataExportLimiter } from '../utils/rateLimiter.js';
-import { sendEmail, emailTemplates } from '../utils/email.js';
+import { sendEmail, emailInBackground, emailTemplates } from '../utils/email.js';
 import { generateReferralCode } from '../utils/referral.js';
 import { accountOf, cutShort, possibleAccounts, storedAddress } from '../utils/emailAddress.js';
 import { logAdminAction } from '../utils/adminLog.js';
@@ -36,12 +36,20 @@ const SIGN_IN_TIMED_OUT = 'Your sign-in timed out. Enter your email and password
 const RESET_LINK_EXPIRED = 'This reset link has expired or was already used. Request a new one.';
 const TOO_MANY_TRIES = 'Too many attempts. Try again in 15 minutes.';
 
-function parseUserAgent(ua = '') {
-  const browser = /Edg/.test(ua) ? 'Edge' : /Chrome/.test(ua) ? 'Chrome'
-    : /Firefox/.test(ua) ? 'Firefox' : /Safari/.test(ua) ? 'Safari' : 'Browser';
-  const os = /Windows/.test(ua) ? 'Windows' : /Macintosh/.test(ua) ? 'macOS'
-    : /Linux/.test(ua) ? 'Linux' : /Android/.test(ua) ? 'Android' : 'device';
-  return `${browser} on ${os}`;
+// The kind of device a request came from, as people would say it: "Chrome on
+// Android". The first match counts: browsers also name the ones they're built
+// on, and Android calls itself Linux as well.
+const BROWSERS = [
+  [/Edg/, 'Edge'], [/OPR|Opera/, 'Opera'], [/SamsungBrowser/, 'Samsung Internet'],
+  [/Firefox|FxiOS/, 'Firefox'], [/Chrome|CriOS/, 'Chrome'], [/Safari/, 'Safari'],
+];
+const SYSTEMS = [
+  [/Windows/, 'Windows'], [/Android/, 'Android'], [/iPhone/, 'iPhone'], [/iPad/, 'iPad'],
+  [/Macintosh/, 'macOS'], [/CrOS/, 'ChromeOS'], [/Linux/, 'Linux'],
+];
+const firstMatch = (list, ua, other) => list.find(([pattern]) => pattern.test(ua))?.[1] ?? other;
+function parseUserAgent(ua) {
+  return `${firstMatch(BROWSERS, ua, 'Browser')} on ${firstMatch(SYSTEMS, ua, 'device')}`;
 }
 
 function anonymizeIp(ip = '') {
@@ -246,22 +254,22 @@ async function requireProof(req, password) {
 }
 
 async function isNewDevice(userId, req) {
-  const ip = getIp(req);
-  const ua = req.headers['user-agent'] ?? '';
+  // New means that nobody signed in to this account from this kind of device in
+  // the last 90 days. The address and the browser's version don't count: mobile
+  // data and updates change them, and the same phone would be new every time.
   const { rows } = await query(
-    `SELECT 1 FROM login_events
-     WHERE user_id = $1 AND success = true AND ip_address = $2 AND user_agent = $3
-       AND created_at > NOW() - INTERVAL '90 days'
-     LIMIT 1`,
-    [userId, ip, ua]
+    `SELECT DISTINCT user_agent FROM login_events
+     WHERE user_id = $1 AND success = true AND created_at > NOW() - INTERVAL '90 days'`,
+    [userId]
   );
-  return rows.length === 0;
+  const device = parseUserAgent(req.headers['user-agent']);
+  return !rows.some((r) => parseUserAgent(r.user_agent) === device);
 }
 
-async function sendNewDeviceAlert(user, req) {
+function sendNewDeviceAlert(user, req) {
   const ip = getIp(req);
   const device = parseUserAgent(req.headers['user-agent']);
-  sendEmail({
+  emailInBackground({
     to: user.email,
     ...emailTemplates.loginAlert({
       name: user.name,
@@ -269,10 +277,15 @@ async function sendNewDeviceAlert(user, req) {
       ip: anonymizeIp(ip),
       time: new Date().toISOString(),
     }),
-  }).catch((err) => logger.error('New-device alert email failed', { userId: user.id, err: err.message }));
+  }, 'New-device alert email failed', { userId: user.id });
 }
 
-async function finishLogin(user, req, res) {
+async function finishLogin(user, req, res, reason, { alert = true } = {}) {
+  // Checked before this sign-in is recorded: afterwards it would find itself,
+  // and no device would ever be new.
+  const newDevice = alert && await isNewDevice(user.id, req);
+  await logLoginEvent(user.id, req, true, reason);
+
   const access = signAccess(user);
   const refresh = signRefresh(user);
   const refreshHash = crypto.createHash('sha256').update(refresh).digest('hex');
@@ -284,9 +297,7 @@ async function finishLogin(user, req, res) {
   );
   await createSession(user.id, refresh, req);
 
-  if (await isNewDevice(user.id, req)) {
-    await sendNewDeviceAlert(user, req);
-  }
+  if (newDevice) sendNewDeviceAlert(user, req);
 
   res
     .cookie('accessToken', access, { ...COOKIE_OPTS, maxAge: 15 * 60 * 1000 })
@@ -437,8 +448,7 @@ router.post(
     await query('UPDATE users SET last_login = NOW() WHERE id = $1', [user.id]);
 
     if (!user.totp_enabled) {
-      await logLoginEvent(user.id, req, true, 'password_ok');
-      await finishLogin(user, req, res);
+      await finishLogin(user, req, res, 'password_ok');
       return res.json({ user: userPayload(user) });
     }
 
@@ -476,8 +486,7 @@ router.post('/login/verify-totp', authLimiter, asyncHandler(async (req, res) => 
   const reason = await spendCode(user.id, String(code), req);
   if (!reason) throw unauthorized('Invalid code');
 
-  await logLoginEvent(user.id, req, true, reason);
-  await finishLogin(user, req, res);
+  await finishLogin(user, req, res, reason);
 
   res.json({ user: userPayload(user) });
 }));
@@ -509,6 +518,7 @@ router.post('/google', authLimiter, asyncHandler(async (req, res) => {
      FROM users WHERE google_id = $1`,
     [googleSub]
   );
+  const returning = Boolean(user);
 
   if (!user) {
     // b) Look up by email
@@ -560,7 +570,7 @@ router.post('/google', authLimiter, asyncHandler(async (req, res) => {
       );
       await logAdminAction(byEmail.id, 'user.google_linked', { email }, ip);
       // Notify user of the new sign-in link
-      sendEmail({
+      emailInBackground({
         to: linked.email,
         ...emailTemplates.loginAlert({
           name: linked.name,
@@ -568,7 +578,7 @@ router.post('/google', authLimiter, asyncHandler(async (req, res) => {
           ip: anonymizeIp(ip),
           time: new Date().toISOString(),
         }),
-      }).catch((err) => logger.error('Google-link alert email failed', { userId: linked.id, err: err.message }));
+      }, 'Google-link alert email failed', { userId: linked.id });
       user = linked;
     } else {
       // New user — create account
@@ -612,9 +622,9 @@ router.post('/google', authLimiter, asyncHandler(async (req, res) => {
     return res.json({ requires_totp: true, challenge_token: challengeToken });
   }
 
-  // g) Mint tokens
-  await logLoginEvent(user.id, req, true, 'google_ok');
-  await finishLogin(user, req, res);
+  // g) Mint tokens. No new-device email for an account that's just been created,
+  // or just linked: linking sent the same email above.
+  await finishLogin(user, req, res, 'google_ok', { alert: returning });
   await query('UPDATE users SET last_login = NOW() WHERE id = $1', [user.id]);
 
   res.json({ user: userPayload(user), requires_totp: false });
@@ -1168,8 +1178,8 @@ router.post('/me/delete-account', requireAuth, ...rejectViewAsWrites, asyncHandl
   });
 
   await logAdminAction(req.user.id, 'user.account_deleted', {}, ip);
-  sendEmail({ to: originalEmail, ...emailTemplates.accountDeleted(u.name) })
-    .catch((err) => logger.error('Account-deleted email failed', { userId: req.user.id, err: err.message }));
+  emailInBackground({ to: originalEmail, ...emailTemplates.accountDeleted(u.name) },
+    'Account-deleted email failed', { userId: req.user.id });
 
   res.clearCookie('accessToken', COOKIE_OPTS).clearCookie('refreshToken', COOKIE_OPTS).clearCookie(ORDERS_COOKIE, COOKIE_OPTS)
     .json({ ok: true, message: 'Account deleted.' });

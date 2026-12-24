@@ -1,6 +1,5 @@
 import { query, tx } from '../db/index.js';
-import { sendEmail, emailTemplates } from './email.js';
-import { logger } from './logger.js';
+import { emailInBackground, emailTemplates } from './email.js';
 
 const CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 
@@ -57,14 +56,12 @@ export async function awardReferralRewards(referralId) {
   });
 
   if (referrerInfo) {
-    sendEmail({ to: referrerInfo.email, ...emailTemplates.referralReward(referrerInfo) }).catch(
-      (err) => logger.warn(`Referral reward email to referrer failed: ${err.message}`)
-    );
+    emailInBackground({ to: referrerInfo.email, ...emailTemplates.referralReward(referrerInfo) },
+      'Referral reward email to referrer failed', { referralId });
   }
   if (referredInfo) {
-    sendEmail({ to: referredInfo.email, ...emailTemplates.referralReward(referredInfo) }).catch(
-      (err) => logger.warn(`Referral reward email to referred failed: ${err.message}`)
-    );
+    emailInBackground({ to: referredInfo.email, ...emailTemplates.referralReward(referredInfo) },
+      'Referral reward email to referred failed', { referralId });
   }
 }
 
