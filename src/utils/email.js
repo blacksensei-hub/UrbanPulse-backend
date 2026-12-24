@@ -8,6 +8,12 @@ import { vatLabel } from './vat.js';
 let transporter = null;
 
 const frontendUrl = () => process.env.FRONTEND_URL || 'http://localhost:5173';
+// Where "View your order" leads. No account shows an order placed without one,
+// so a guest goes to the tracking page. That asks for the email address or
+// phone number they ordered with, which never goes in a link.
+const orderUrl = (o) => (o.user_id
+  ? `${frontendUrl()}/account/orders/${o.id}`
+  : `${frontendUrl()}/track?order=${encodeURIComponent(o.order_number)}`);
 const formatGHS = (amount) => {
   const [int, dec] = Number(amount || 0).toFixed(2).split('.');
   return `GH₵ ${int.replace(/\B(?=(\d{3})+(?!\d))/g, ',')}.${dec}`;
@@ -328,7 +334,6 @@ export const emailTemplates = {
   },
 
   orderConfirmation: (order, items = [], { couponDiscount = 0, expressRateGhs = null, taxRatePercent = null } = {}) => {
-    const orderUrl = `${frontendUrl()}/account/orders/${order.id}`;
     const address = parseAddress(order.shipping_address);
     const first = firstName(address.name);
 
@@ -406,7 +411,7 @@ export const emailTemplates = {
       </table>
       ${totalsHtml}
       ${addressBlock}
-      ${ctaButton('View your order', orderUrl)}
+      ${ctaButton('View your order', orderUrl(order))}
       <p style="margin:20px 0 0;font-size:13px;color:${COLOR.muted};">${deliveryLine}</p>
       <p style="margin:16px 0 0;font-size:13px;color:${COLOR.muted};">Questions? Reply to this email{{SUPPORT_WHATSAPP_HTML}}.</p>
     `;
@@ -424,7 +429,7 @@ export const emailTemplates = {
     return {
       subject: `Your UrbanPulse order ${order.order_number}`,
       html: renderLayout({ preheader: `Order ${order.order_number} confirmed · ${formatGHS(total)}`, bodyHtml }),
-      text: `Thanks, ${first}.\n\nOrder ${order.order_number}\n\n${itemsText}\n\n${totalsText}\n\n${deliveryLine}\n\nView your order: ${orderUrl}${renderTextFooter()}`,
+      text: `Thanks, ${first}.\n\nOrder ${order.order_number}\n\n${itemsText}\n\n${totalsText}\n\n${deliveryLine}\n\nView your order: ${orderUrl(order)}${renderTextFooter()}`,
     };
   },
 
@@ -459,17 +464,16 @@ export const emailTemplates = {
       ${h1('Your order is confirmed.')}
       <p style="margin:0 0 4px;font-family:${MONO};font-size:13px;color:${COLOR.muted};">${escapeHtml(o.order_number)}</p>
       <p style="margin:16px 0 0;font-size:15px;line-height:1.6;">We are preparing your order now.${cashLine}</p>
-      ${ctaButton('View your order', `${frontendUrl()}/account/orders/${o.id}`)}
+      ${ctaButton('View your order', orderUrl(o))}
     `;
     return {
       subject: `Your UrbanPulse order ${o.order_number} is confirmed`,
       html: renderLayout({ preheader: `Order ${o.order_number} confirmed and being prepared`, bodyHtml }),
-      text: `Order ${o.order_number} is confirmed.\n\nWe are preparing your order now.${cashLine}\n\nView your order: ${frontendUrl()}/account/orders/${o.id}${renderTextFooter()}`,
+      text: `Order ${o.order_number} is confirmed.\n\nWe are preparing your order now.${cashLine}\n\nView your order: ${orderUrl(o)}${renderTextFooter()}`,
     };
   },
 
   shipped: (o, trackingNumber = null, { carrier = null, trackingUrl = null, expressRateGhs = null } = {}) => {
-    const orderUrl = `${frontendUrl()}/account/orders/${o.id}`;
     const deliveryLine = shippingLabel(o.shipping_cost, expressRateGhs);
 
     // Graceful degradation: with no tracking number, render exactly today's
@@ -493,7 +497,7 @@ export const emailTemplates = {
       <p style="margin:0 0 4px;font-family:${MONO};font-size:13px;color:${COLOR.muted};">${escapeHtml(o.order_number)}</p>
       ${trackingBlock}
       <p style="margin:16px 0 0;font-size:13px;color:${COLOR.muted};">${deliveryLine}</p>
-      ${ctaButton('View your order', orderUrl)}
+      ${ctaButton('View your order', orderUrl(o))}
       ${secondaryCta}
     `;
 
@@ -508,7 +512,7 @@ export const emailTemplates = {
     return {
       subject: `Order ${o.order_number} has shipped`,
       html: renderLayout({ preheader, bodyHtml }),
-      text: `Order ${o.order_number} has shipped.${trackingText}\n\n${deliveryLine}\n\nView your order: ${orderUrl}${renderTextFooter()}`,
+      text: `Order ${o.order_number} has shipped.${trackingText}\n\n${deliveryLine}\n\nView your order: ${orderUrl(o)}${renderTextFooter()}`,
     };
   },
 
@@ -518,12 +522,12 @@ export const emailTemplates = {
       ${h1('Your order has arrived.')}
       <p style="margin:0 0 4px;font-family:${MONO};font-size:13px;color:${COLOR.muted};">${escapeHtml(o.order_number)}</p>
       <p style="margin:16px 0 0;font-size:15px;line-height:1.6;">Enjoy your purchase. If anything isn't right, our returns policy covers you for 30 days.</p>
-      ${ctaButton('View your order', `${frontendUrl()}/account/orders/${o.id}`)}
+      ${ctaButton('View your order', orderUrl(o))}
     `;
     return {
       subject: `Order ${o.order_number} delivered`,
       html: renderLayout({ preheader: `Order ${o.order_number} has been delivered`, bodyHtml }),
-      text: `Order ${o.order_number} has been delivered. Enjoy your purchase.\n\nView your order: ${frontendUrl()}/account/orders/${o.id}${renderTextFooter()}`,
+      text: `Order ${o.order_number} has been delivered. Enjoy your purchase.\n\nView your order: ${orderUrl(o)}${renderTextFooter()}`,
     };
   },
 
