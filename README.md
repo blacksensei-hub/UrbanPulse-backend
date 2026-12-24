@@ -113,6 +113,15 @@ Vercel also runs three jobs once a day (`vercel.json`). Times are in UTC, which 
 
 To run one by hand on GitHub: Actions → run a scheduled job → Run workflow. It needs a repository secret named `CRON_SECRET`, with the same value as on Vercel.
 
+## Two-factor sign-in
+
+With it on, signing in takes the password or Google, and then a code: six digits from the authenticator app, or one of ten recovery codes (`src/routes/auth.js`).
+
+- **A code works once.** One from the app is good for its own half minute, and for the ones just before and after.
+- **Changing the password, or switching two-factor sign-in on or off,** takes the current password. An account without a password gives a code instead.
+- **After five wrong tries in 15 minutes,** at a code or at that password, the account has to wait, wherever they came from.
+- **A new password signs out every other device,** within 15 minutes.
+
 ## Who can open an order
 
 `src/utils/orderAccess.js` decides who can see an order, its history and its receipt, and who can start its payment:
@@ -152,7 +161,7 @@ npm test           # pricing checks, then the tests in test/
 
 The tests go through the real routes. Among them:
 - `checkout.test.js`: order totals, coupons, store credit, stock (including two customers buying the last unit at once), and the Paystack payment that marks an order paid
-- `sign-in.test.js`: signing in with a password or Google, with and without two-step sign-in, and what counts as being signed in
+- `sign-in.test.js`: signing in with a password or Google, with and without two-factor sign-in, what counts as being signed in, and what it takes to change how an account signs in
 - `order-access.test.js`: who can open an order, get its receipt, pay for it or return it, and coming back from Paystack
 - `order-expiry.test.js` and `money-back.test.js`: releasing unpaid orders, and refunds of every kind
 - `admin-orders.test.js` and `admin-new-order.test.js`: every way an admin can change or place an order, what each gives back, and what the customer is told
