@@ -1,8 +1,10 @@
-// Confirming a Paystack payment. The webhook and the customer's return from
-// Paystack (/api/checkout/verify) both land here, and whichever arrives
-// first does the whole job: marks the order paid, writes its history,
-// awards loyalty points, and sends the confirmation and referral credit.
-// The second finds the order already paid and does nothing.
+// Paystack payments: opening the payment page, and confirming what was paid.
+//
+// The webhook and the customer's return from Paystack (/api/checkout/verify)
+// both confirm a payment here, and whichever arrives first does the whole
+// job: marks the order paid, writes its history, awards loyalty points, and
+// sends the confirmation and referral credit. The second finds the order
+// already paid and does nothing.
 //
 // A payment can arrive after its order was cancelled: the expiry job
 // (jobs/orderExpiry.js) releases orders left unpaid for 2 hours. Such an
@@ -16,8 +18,50 @@ import { logger } from './logger.js';
 import { checkAndQualifyReferral } from './referral.js';
 import { awardPointsForOrder } from './loyalty.js';
 import { getSettings } from './settingsCache.js';
-import { refundTransaction } from './paystackHelper.js';
+import { initializeTransaction, refundTransaction } from './paystackHelper.js';
+import { badRequest } from './helpers.js';
 import { reinstateExpiredOrder } from './refunds.js';
+
+/**
+ * Opens a Paystack payment page for an order and saves its reference on it.
+ * Returns Paystack's data; `authorization_url` is where the customer pays.
+ */
+export async function startPayment(order, channels = ['mobile_money', 'card', 'bank']) {
+  // First init uses the order_number as the Paystack reference (easy manual
+  // correlation). Retries after a prior successful init need a fresh suffixed
+  // reference — Paystack rejects re-initializing a reference it has seen.
+  // Webhook/verify/refund all correlate via the stored paystack_reference
+  // column, so a changed reference stays consistent end-to-end.
+  const reference = order.paystack_reference
+    ? `${order.order_number}-R${Date.now().toString(36)}`
+    : order.order_number;
+  const email = order.email || order.shipping_address?.email;
+  if (!email) throw badRequest('Add an email address so we can send your receipt.');
+
+  const frontend = process.env.FRONTEND_URL || 'http://localhost:5173';
+  const data = await initializeTransaction({
+    email,
+    amount: order.total, // helper converts GHS → pesewas
+    reference,
+    // No &reference= here — Paystack appends its own ?trxref=&reference= to
+    // the callback, and doubling them up produced a messy success URL.
+    callback_url: `${frontend}/order-success?id=${order.id}`,
+    metadata: {
+      order_id: order.id,
+      order_number: order.order_number,
+      custom_fields: [
+        { display_name: 'Order Number', variable_name: 'order_number', value: order.order_number },
+      ],
+    },
+    channels,
+  });
+
+  await query(
+    'UPDATE orders SET paystack_reference = $1 WHERE id = $2',
+    [reference, order.id]
+  );
+  return data;
+}
 
 /** True when a charge pays the order in full, in cedis (amounts in pesewas). */
 export function chargeCovers(order, charge) {

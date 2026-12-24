@@ -9,61 +9,9 @@ import { getSettings } from '../utils/settingsCache.js';
 import { redeemPoints } from '../utils/loyalty.js';
 import { logger } from '../utils/logger.js';
 import { shippingFor, bundleDiscount, orderTotals } from '../utils/pricing.js';
+import { resolveCoupon } from '../utils/coupons.js';
+import { addOrderItem } from '../utils/orderItems.js';
 import { lookupLimiter } from '../utils/rateLimiter.js';
-
-async function resolveCoupon(queryFn, coupon_code, { subtotal, shipping, userId, email }) {
-  const cp = await queryFn.query(
-    `SELECT id, type, value, min_order_amount, usage_limit, used_count,
-            valid_from, valid_until, is_active, first_order_only,
-            starts_at, buy_x, get_y
-     FROM coupons WHERE UPPER(code) = UPPER($1)`,
-    [coupon_code]
-  );
-  const cpRow = cp.rows[0];
-  if (!cpRow)                throw badRequest('Invalid coupon code');
-  if (!cpRow.is_active)      throw badRequest('Coupon is not active');
-  if (cpRow.starts_at && new Date(cpRow.starts_at) > new Date())
-                             throw badRequest('Coupon is not yet valid');
-  if (cpRow.valid_from && new Date(cpRow.valid_from) > new Date())
-                             throw badRequest('Coupon is not yet valid');
-  if (cpRow.valid_until && new Date(cpRow.valid_until) < new Date())
-                             throw badRequest('Coupon has expired');
-  if (cpRow.usage_limit && cpRow.used_count >= cpRow.usage_limit)
-                             throw badRequest('Coupon usage limit reached');
-  if (subtotal < Number(cpRow.min_order_amount)) {
-    const min = Number(cpRow.min_order_amount).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
-    throw badRequest(`This code needs an order of GH₵ ${min} or more.`);
-  }
-  // An earlier order is one that went through: paid (or since refunded), or
-  // cash on delivery not cancelled. A payment abandoned at Paystack doesn't
-  // count. Guests are matched by email, as are customers who once ordered
-  // as a guest, so a first-order coupon can't be reused by staying signed out.
-  if (cpRow.first_order_only && (userId || email)) {
-    const prev = await queryFn.query(
-      `SELECT id FROM orders
-        WHERE (user_id = $1 OR LOWER(email) = LOWER($2))
-          AND (payment_status IN ('paid', 'refunded')
-               OR (payment_method = 'cod' AND status <> 'cancelled'))
-        LIMIT 1`,
-      [userId ?? null, email ?? null]
-    );
-    if (prev.rows.length > 0) throw badRequest('Coupon is valid for first orders only');
-  }
-
-  let discount = 0;
-  let label = '';
-  if (cpRow.type === 'percentage') {
-    discount = +(subtotal * Number(cpRow.value) / 100).toFixed(2);
-    label = `${cpRow.value}% off`;
-  } else if (cpRow.type === 'fixed') {
-    discount = Math.min(Number(cpRow.value), subtotal);
-    label = `GH₵ ${Number(cpRow.value).toFixed(2)} off`;
-  } else if (cpRow.type === 'free_shipping') {
-    discount = shipping;
-    label = 'Free shipping applied';
-  }
-  return { discount, couponId: cpRow.id, type: cpRow.type, value: cpRow.value, label };
-}
 
 const featureDisabled = () => Object.assign(new Error('This feature is currently disabled'), { status: 503 });
 
@@ -266,49 +214,7 @@ router.post(
         }
       }
 
-      for (const it of items.rows) {
-        if (it.is_preorder) {
-          // ── Pre-order: bypass stock; check preorder_limit with row-level lock ─
-          if (it.preorder_limit !== null) {
-            const { rows: [p] } = await c.query(
-              'SELECT preorder_count, preorder_limit FROM products WHERE id = $1 FOR UPDATE',
-              [it.product_id]
-            );
-            if (Number(p.preorder_count) + it.quantity > Number(p.preorder_limit))
-              throw badRequest(`Pre-order limit reached for "${it.name}"`);
-          }
-          await c.query(
-            'UPDATE products SET preorder_count = preorder_count + $1 WHERE id = $2',
-            [it.quantity, it.product_id]
-          );
-          await c.query(
-            `INSERT INTO order_items
-              (order_id, product_name, product_image, quantity, unit_price,
-               variant_description, variant_id, is_preorder, preorder_ships_at)
-             VALUES ($1,$2,$3,$4,$5,$6,$7,true,$8)`,
-            [orderId, it.name, it.images?.[0] ?? null, it.quantity, it.price,
-             `${it.size ?? ''} / ${it.color ?? ''}`.trim(),
-             it.variant_id, it.preorder_ships_at]
-          );
-        } else {
-          // ── Normal: stock check + decrement ─────────────────────────────────
-          // Taken in one conditional update: two orders for the last unit
-          // can't both pass a check made on a stock figure read earlier.
-          const took = await c.query(
-            'UPDATE product_variants SET stock = stock - $1 WHERE id = $2 AND stock >= $1 RETURNING stock',
-            [it.quantity, it.variant_id]
-          );
-          if (!took.rows.length) throw badRequest(`Out of stock: ${it.name}`);
-          await c.query(
-            `INSERT INTO order_items
-              (order_id, product_name, product_image, quantity, unit_price,
-               variant_description, variant_id)
-             VALUES ($1,$2,$3,$4,$5,$6,$7)`,
-            [orderId, it.name, it.images?.[0] ?? null, it.quantity, it.price,
-             `${it.size ?? ''} / ${it.color ?? ''}`.trim(), it.variant_id]
-          );
-        }
-      }
+      for (const it of items.rows) await addOrderItem(c, orderId, it);
 
       if (payment_method === 'cod') {
         await c.query(
@@ -436,6 +342,7 @@ router.get('/user/me', requireAuth, viewAsMiddleware, asyncHandler(async (req, r
       ORDER BY o.created_at DESC`,
     [userId]
   );
+  for (const order of rows) delete order.admin_notes; // the store's own notes
   res.json(rows);
 }));
 
@@ -509,6 +416,7 @@ router.get('/:id', optionalAuth, asyncHandler(async (req, res) => {
   if (req.user && order.user_id && order.user_id !== req.user.id && req.user.role !== 'admin') {
     throw notFound("We couldn't find that order.");
   }
+  delete order.admin_notes; // the store's own notes, not the customer's
   // Joined through product_variants since order_items only stores variant_id — needed so the
   // customer-facing "write a review" action on a delivered order (Account.jsx) knows which
   // product/slug each line item is for and whether this user has already reviewed it.

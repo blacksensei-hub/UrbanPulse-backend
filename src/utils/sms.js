@@ -28,6 +28,7 @@ export async function sendSMS({ to, message }) {
         message,
         recipients: [to],
       }),
+      signal: AbortSignal.timeout(10_000), // some requests wait for their SMS to go
     }
   );
   if (!res.ok) {

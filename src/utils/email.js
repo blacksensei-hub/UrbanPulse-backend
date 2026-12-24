@@ -211,10 +211,16 @@ function getTransporter() {
     port: Number(process.env.SMTP_PORT) || 587,
     secure: false,
     auth: { user: process.env.SMTP_USER, pass: process.env.SMTP_PASS },
+    // A mail server that doesn't answer gives up in seconds, not nodemailer's
+    // default of minutes: some requests wait for their emails to go.
+    connectionTimeout: 10_000,
+    greetingTimeout: 10_000,
+    socketTimeout: 20_000,
   });
   return transporter;
 }
 
+// Resolves to whether it was really sent: without SMTP settings it's only logged.
 export async function sendEmail({ to, subject, html, text, headers }) {
   const settings = await getSettings().catch((err) => {
     logger.error('sendEmail: getSettings failed, falling back to default contact info', { err: err.message });
@@ -236,7 +242,7 @@ export async function sendEmail({ to, subject, html, text, headers }) {
   const t = getTransporter();
   if (!t) {
     logger.info({ to, subject, text: resolvedText }, '[email] dev-mode log');
-    return;
+    return false;
   }
   await t.sendMail({
     // Without SMTP_FROM, send as the account we sign in with: a made-up
@@ -248,6 +254,7 @@ export async function sendEmail({ to, subject, html, text, headers }) {
     to, subject, html: resolvedHtml, text: resolvedText,
     ...(headers ? { headers } : {}),
   });
+  return true;
 }
 
 export const emailTemplates = {
@@ -411,22 +418,43 @@ export const emailTemplates = {
     };
   },
 
+  // The link to pay for a Paystack order an admin placed for a customer (New
+  // order). Unpaid, it's released after 2 hours like any other, see
+  // jobs/orderExpiry.js.
+  paymentLink: (o, items, url) => {
+    const lines = items.map((it) => `${it.product_name} × ${it.quantity}`);
+    const bodyHtml = `
+      ${eyebrow('Your order')}
+      ${h1('Ready for you to pay.')}
+      <p style="margin:0 0 4px;font-family:${MONO};font-size:13px;color:${COLOR.muted};">${escapeHtml(o.order_number)}</p>
+      <p style="margin:16px 0 0;font-size:15px;line-height:1.6;">${lines.map(escapeHtml).join('<br/>')}</p>
+      <p style="margin:16px 0 0;font-size:15px;line-height:1.6;">Pay by mobile money or card. We're holding these for you for 2 hours; after that they go back on sale.</p>
+      ${ctaButton(`Pay ${formatGHS(o.total)}`, escapeHtml(url))}
+    `;
+    return {
+      subject: `Pay for your UrbanPulse order ${o.order_number}`,
+      html: renderLayout({ preheader: `${formatGHS(o.total)} to pay for order ${o.order_number}`, bodyHtml }),
+      text: `Your UrbanPulse order ${o.order_number} is ready for you to pay.\n\n${lines.join('\n')}\nTotal: ${formatGHS(o.total)}\n\nPay by mobile money or card: ${url}\n\nWe're holding these for you for 2 hours; after that they go back on sale.${renderTextFooter()}`,
+    };
+  },
+
   // Fires from POST /admin/orders/:id/confirm-cod — the moment an admin
   // confirms a COD order by phone/WhatsApp. This is the "COD confirmation"
   // notice in practice, and also the generic post-payment "preparing" notice
   // for any order manually moved to 'processing'.
   processing: (o) => {
+    const cashLine = o.payment_method === 'cod' ? ' Cash will be collected on delivery.' : '';
     const bodyHtml = `
       ${eyebrow('Order confirmed')}
       ${h1('Your order is confirmed.')}
       <p style="margin:0 0 4px;font-family:${MONO};font-size:13px;color:${COLOR.muted};">${escapeHtml(o.order_number)}</p>
-      <p style="margin:16px 0 0;font-size:15px;line-height:1.6;">We are preparing your order now. Cash will be collected on delivery.</p>
+      <p style="margin:16px 0 0;font-size:15px;line-height:1.6;">We are preparing your order now.${cashLine}</p>
       ${ctaButton('View your order', `${frontendUrl()}/account/orders/${o.id}`)}
     `;
     return {
       subject: `Your UrbanPulse order ${o.order_number} is confirmed`,
       html: renderLayout({ preheader: `Order ${o.order_number} confirmed and being prepared`, bodyHtml }),
-      text: `Order ${o.order_number} is confirmed.\n\nWe are preparing your order now. Cash will be collected on delivery.\n\nView your order: ${frontendUrl()}/account/orders/${o.id}${renderTextFooter()}`,
+      text: `Order ${o.order_number} is confirmed.\n\nWe are preparing your order now.${cashLine}\n\nView your order: ${frontendUrl()}/account/orders/${o.id}${renderTextFooter()}`,
     };
   },
 

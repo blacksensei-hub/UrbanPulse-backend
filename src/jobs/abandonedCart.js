@@ -1,23 +1,47 @@
 import { query } from '../db/index.js';
 import { logger } from '../utils/logger.js';
 import { sendEmail, emailTemplates } from '../utils/email.js';
+import { resolveCoupon } from '../utils/coupons.js';
+import { HttpError } from '../utils/helpers.js';
 
 const CART_URL = `${process.env.FRONTEND_URL ?? 'http://localhost:5173'}/cart`;
 
-async function getActiveCoupon() {
-  try {
-    const { rows } = await query(
-      `SELECT code FROM coupons
-       WHERE is_active = TRUE
-         AND (expires_at IS NULL OR expires_at > NOW())
-         AND min_order_amount = 0
-       ORDER BY created_at DESC LIMIT 1`
-    );
-    return rows[0]?.code ?? null;
-  } catch (err) {
-    logger.error('abandonedCartJob: getActiveCoupon query failed', { err: err.message });
-    return null;
+// Codes these emails could offer, newest first: active, for a bag of any size,
+// and good for at least another day, so they still work when the email is read.
+// A code that works only once was made for someone in particular, so it's never
+// offered. `left` counts down as this run offers them, so a code with 3 uses
+// left goes to 3 people, not everyone.
+async function codesToOffer() {
+  const { rows } = await query(
+    `SELECT code, usage_limit, used_count FROM coupons
+      WHERE is_active = TRUE AND COALESCE(min_order_amount, 0) = 0
+        AND COALESCE(usage_limit, 0) <> 1
+        AND (valid_until IS NULL OR valid_until > LOCALTIMESTAMP + INTERVAL '1 day')
+      ORDER BY created_at DESC, id DESC LIMIT 20`
+  );
+  return rows.map(({ code, usage_limit: limit, used_count: used }) => ({ code, left: limit ? limit - used : Infinity }));
+}
+
+// The newest of them that checkout would accept from this customer. Checkout's
+// own rules decide, so nobody is offered a code that hasn't started, has been
+// used up, or is for first orders when they've ordered before.
+async function codeFor(cart, items, codes) {
+  const subtotal = items.reduce((sum, it) => sum + Number(it.price) * it.quantity, 0);
+  for (const offer of codes.filter((c) => c.left > 0)) {
+    try {
+      await resolveCoupon({ query }, offer.code, { subtotal, shipping: 0, userId: cart.user_id, email: cart.email });
+      return offer;
+    } catch (err) {
+      if (!(err instanceof HttpError)) throw err;
+    }
   }
+  return null;
+}
+
+// The email is worth sending without a code.
+function withoutCode(err) {
+  logger.error('abandonedCartJob: finding a coupon failed', { err: err.message });
+  return null;
 }
 
 export async function runAbandonedCartJob() {
@@ -42,7 +66,7 @@ export async function runAbandonedCartJob() {
     return { processed: 0, emails_sent: 0 };
   }
 
-  const coupon = await getActiveCoupon();
+  const codes = (await codesToOffer().catch(withoutCode)) ?? [];
   let sent = 0;
 
   for (const cart of carts) {
@@ -58,10 +82,11 @@ export async function runAbandonedCartJob() {
 
       if (items.length === 0) continue;
 
+      const offer = await codeFor(cart, items, codes).catch(withoutCode);
       const template = emailTemplates.abandonedCart({
         user: { name: cart.name, email: cart.email },
         items,
-        coupon,
+        coupon: offer?.code ?? null,
         cartUrl: CART_URL,
       });
 
@@ -82,6 +107,7 @@ export async function runAbandonedCartJob() {
         throw err;
       }
 
+      if (offer) offer.left--;
       sent++;
     } catch (err) {
       logger.error('abandonedCartJob: failed to process cart', { cartId: cart.id, err: err.message });

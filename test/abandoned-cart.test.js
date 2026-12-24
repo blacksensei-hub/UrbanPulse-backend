@@ -1,16 +1,16 @@
 // test/abandoned-cart.test.js
 //
 // The "you left something behind" email, run as Vercel's daily timer runs it:
-// who gets one, that nobody gets two, and what happens when it can't be sent.
-// Real routes, a real (throwaway) database, and a mail server on this machine
-// that only notes who was written to.
+// who gets one, that nobody gets two, what happens when it can't be sent, and
+// that a discount code in it is one checkout accepts. Real routes, a real
+// (throwaway) database, and a mail server on this machine that only notes who
+// was written to and what was said.
 
 import { after, before, beforeEach, describe, test } from 'node:test';
 import assert from 'node:assert/strict';
-import net from 'node:net';
-import readline from 'node:readline';
 
 import { createTestDatabase, dropTestDatabase, skipReason } from './support/testdb.js';
+import { mailbox } from './support/mailbox.js';
 
 // false, not null: node:test treats `skip: null` as "skip".
 const skip = skipReason() || false;
@@ -22,6 +22,7 @@ Object.assign(process.env, {
   DOTENV_CONFIG_PATH: 'test/support/no-such.env',
   NODE_ENV: 'test',
   LOG_LEVEL: 'error',
+  JWT_SECRET: 'test-only-jwt-secret',
   CRON_SECRET: CRON,
   ENABLE_CART_RECOVERY: 'true',
   SMTP_HOST: '127.0.0.1',
@@ -30,48 +31,24 @@ Object.assign(process.env, {
   FRONTEND_URL: 'http://localhost:5173',
 });
 
-// ── Mail server stand-in ─────────────────────────────────────────────
-const mail = { sentTo: [], refuse: false };
-const mailServer = net.createServer((socket) => {
-  let to = null;
-  let inMessage = false;
-  const say = (line) => socket.write(`${line}\r\n`);
-  say('220 stand-in');
-  readline.createInterface({ input: socket }).on('line', (line) => {
-    if (inMessage) {
-      if (line !== '.') return;
-      inMessage = false;
-      mail.sentTo.push(to);
-      setTimeout(say, 50, '250 accepted'); // slow enough for two runs to overlap
-    } else if (/^RCPT TO:/i.test(line)) {
-      to = line.match(/<(.+)>/)[1];
-      say(mail.refuse ? '451 try again later' : '250 ok');
-    } else if (/^DATA/i.test(line)) {
-      inMessage = true;
-      say('354 go ahead');
-    } else if (/^QUIT/i.test(line)) {
-      socket.end('221 bye\r\n');
-    } else {
-      say('250 ok');
-    }
-  });
-});
-
+const mail = mailbox();
 let server;
 let base;
 let db;
+let signAccess;
 
 before(async () => {
   if (skip) return;
-  mailServer.listen(0, '127.0.0.1');
-  await new Promise((resolve) => mailServer.once('listening', resolve));
-  process.env.SMTP_PORT = String(mailServer.address().port);
+  process.env.SMTP_PORT = String(await mail.open());
   process.env.DATABASE_URL = await createTestDatabase(DB_NAME);
 
   const express = (await import('express')).default;
   ({ pool: db } = await import('../src/db/index.js'));
+  ({ signAccess } = await import('../src/middleware/auth.js'));
   const app = express();
+  app.use(express.json());
   app.use('/api/cron', (await import('../src/routes/cron.js')).default);
+  app.use('/api/orders', (await import('../src/routes/orders.js')).default);
   app.use((await import('../src/middleware/errorHandler.js')).errorHandler);
   server = app.listen(0, '127.0.0.1');
   await new Promise((resolve) => server.once('listening', resolve));
@@ -81,15 +58,17 @@ before(async () => {
 after(async () => {
   if (skip) return;
   server?.close();
-  mailServer.close();
+  mail.close();
   await db?.end();
   await dropTestDatabase(DB_NAME);
 });
 
 beforeEach(async () => {
   if (skip) return;
-  Object.assign(mail, { sentTo: [], refuse: false });
+  mail.reset();
   await db.query('DELETE FROM carts');
+  await db.query('DELETE FROM order_coupons');
+  await db.query('DELETE FROM coupons');
 });
 
 let seq = 0;
@@ -136,5 +115,80 @@ describe('the email about a bag left behind', { skip }, () => {
     mail.refuse = false;
     assert.equal((await run()).emails_sent, 1);
     assert.deepEqual(mail.sentTo, [email]);
+  });
+});
+
+describe('the discount code in it', { skip }, () => {
+  // Newer than the ones made before it. Good for anyone unless `rules` say otherwise.
+  async function coupon(code, rules = {}) {
+    seq += 1;
+    const columns = { code, type: 'percentage', value: 10, created_at: new Date(2026, 0, 1, 0, seq), ...rules };
+    const names = Object.keys(columns);
+    await db.query(`INSERT INTO coupons (${names.join(', ')}) VALUES (${names.map((_, i) => `$${i + 1}`).join(', ')})`, Object.values(columns));
+  }
+  const inHours = (hours) => new Date(Date.now() + hours * 3_600_000);
+  const offered = (email) => mail.to(email)[0].body.match(/Use code (\w+) at checkout/)?.[1] ?? null;
+
+  // What the customer does next: checks out with the bag they left.
+  async function checkOut(email, code) {
+    const { rows: [user] } = await db.query('SELECT id, role FROM users WHERE email = $1', [email]);
+    const res = await fetch(`${base}/api/orders`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${signAccess(user)}` },
+      body: JSON.stringify({ email, coupon_code: code, shipping_address: { name: 'Ama', line1: '12 Oxford St', city: 'Accra', phone: '0244000000' } }),
+    });
+    return { status: res.status, body: await res.json() };
+  }
+
+  test('is the newest one that checkout takes from them', async () => {
+    await coupon('OLDER');
+    await coupon('GOOD');
+    await coupon('SWITCHEDOFF', { is_active: false });
+    await coupon('ENDED', { valid_until: inHours(-1) });
+    await coupon('ENDSTONIGHT', { valid_until: inHours(3) });
+    await coupon('NOTYET', { starts_at: inHours(48) });
+    await coupon('NOTVALIDYET', { valid_from: inHours(48) });
+    await coupon('USEDUP', { usage_limit: 5, used_count: 5 });
+    await coupon('BIGBAGS', { min_order_amount: 5000 });
+    await coupon('FORONEPERSON', { usage_limit: 1 });
+    const email = await bagLeft(5);
+    await run();
+    assert.equal(offered(email), 'GOOD');
+
+    const { status, body } = await checkOut(email, offered(email));
+    assert.equal(status, 201, JSON.stringify(body));
+    assert.equal(Number(body.subtotal), 200);
+    assert.equal(Number(body.total), 180 + Number(body.shipping_cost) + Number(body.tax));
+  });
+
+  test("isn't a first-order code for someone who has ordered before", async () => {
+    await coupon('ANYONE');
+    await coupon('FIRSTORDER', { first_order_only: true });
+    const [firstTimer, regular] = [await bagLeft(5), await bagLeft(5)];
+    await db.query(
+      `INSERT INTO orders (user_id, order_number, subtotal, total, status, payment_status, created_at)
+       SELECT id, 'ORD-EARLIER', 100, 100, 'delivered', 'paid', NOW() - INTERVAL '30 days' FROM users WHERE email = $1`,
+      [regular],
+    );
+    await run();
+    assert.deepEqual([offered(firstTimer), offered(regular)], ['FIRSTORDER', 'ANYONE']);
+    assert.equal((await checkOut(firstTimer, 'FIRSTORDER')).status, 201);
+  });
+
+  test("isn't promised to more people than it has uses left", async () => {
+    await coupon('ANYONE');
+    await coupon('TWOLEFT', { usage_limit: 5, used_count: 3 });
+    const emails = [await bagLeft(5), await bagLeft(5), await bagLeft(5)];
+    await run();
+    assert.deepEqual(emails.map(offered).sort(), ['ANYONE', 'TWOLEFT', 'TWOLEFT']);
+  });
+
+  test('is left out when there is none to offer', async () => {
+    await coupon('ENDED', { valid_until: inHours(-1) });
+    const email = await bagLeft(5);
+    await run();
+    assert.equal(mail.to(email).length, 1);
+    assert.equal(offered(email), null);
+    assert.doesNotMatch(mail.to(email)[0].body, /Use code/);
   });
 });
