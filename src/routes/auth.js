@@ -178,9 +178,9 @@ function spendCode(userId, code, req) {
   });
 }
 
-// Being signed in isn't enough to change the password or two-step sign-in. It
-// takes the current password too, or a code if the account only uses Google. An
-// account with neither has nothing to ask for.
+// Being signed in isn't enough to change how an account signs in, or to delete
+// it. That takes the current password too, or a code if the account only uses
+// Google. An account with neither has nothing to ask for.
 async function requireProof(req, password) {
   const { rows: [{ has_password }] } = await query('SELECT password_hash IS NOT NULL AS has_password FROM users WHERE id = $1', [req.user.id]);
   if (has_password) {
@@ -545,8 +545,9 @@ router.post('/google', authLimiter, asyncHandler(async (req, res) => {
 // ── POST /api/auth/google/link ────────────────────────────────────────────────
 
 router.post('/google/link', requireAuth, asyncHandler(async (req, res) => {
-  const { id_token } = req.body;
+  const { id_token, password } = req.body;
   if (!id_token) throw badRequest('id_token is required');
+  await requireProof(req, password);
 
   let gPayload;
   try {
@@ -568,10 +569,13 @@ router.post('/google/link', requireAuth, asyncHandler(async (req, res) => {
     return res.status(409).json({ message: 'This Google account is already linked to another account' });
   }
 
-  await query(
-    'UPDATE users SET google_id = $1, avatar_url = COALESCE($2, avatar_url) WHERE id = $3',
+  // Not over another one, which may be the only way its owner signs in
+  const { rowCount } = await query(
+    `UPDATE users SET google_id = $1, avatar_url = COALESCE($2, avatar_url)
+     WHERE id = $3 AND (google_id IS NULL OR google_id = $1)`,
     [googleSub, picture ?? null, req.user.id]
   );
+  if (!rowCount) throw new HttpError(409, 'Another Google account is linked. Remove it first.');
   await logAdminAction(req.user.id, 'user.google_linked', { sub: googleSub }, ip);
 
   res.json({ message: 'Google account linked' });
@@ -593,10 +597,7 @@ router.delete('/google/link', requireAuth, asyncHandler(async (req, res) => {
       message: 'Set a password first so you can still log in after removing Google sign-in.',
     });
   }
-
-  if (!password || !(await bcrypt.compare(password, u.password_hash))) {
-    throw unauthorized('Incorrect password');
-  }
+  await requireProof(req, password);
 
   await query('UPDATE users SET google_id = NULL WHERE id = $1', [req.user.id]);
   await logAdminAction(req.user.id, 'user.google_unlinked', {}, ip);
@@ -1031,10 +1032,7 @@ router.post('/me/delete-account', requireAuth, ...rejectViewAsWrites, asyncHandl
       requires_password_setup: true,
     });
   }
-
-  if (!password || !(await bcrypt.compare(password, u.password_hash))) {
-    throw unauthorized('Incorrect password');
-  }
+  await requireProof(req, password);
 
   const originalEmail = u.email; // captured before anonymization, for the confirmation email below
 
