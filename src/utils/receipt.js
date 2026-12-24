@@ -18,6 +18,9 @@ const BUSINESS_DEFAULTS = {
   email:   'noreply.urbanpulse0@gmail.com',
 };
 
+// Anything else was paid through Paystack.
+const PAYMENT_LABELS = { cod: 'Cash on Delivery', manual_cash: 'Cash', manual_momo: 'Mobile Money' };
+
 const ACCENT = '#D85A30';
 const TEXT   = '#1A1A1A';
 const MUTED  = '#6B6B66';
@@ -105,7 +108,7 @@ export async function generateReceiptPDF(order, items, user, { couponDiscount = 
     const orderDate    = new Date(order.created_at).toLocaleDateString('en-GB', {
       day: '2-digit', month: 'long', year: 'numeric',
     });
-    const paymentLabel = order.payment_method === 'cod' ? 'Cash on Delivery' : 'Paystack';
+    const paymentLabel = PAYMENT_LABELS[order.payment_method] ?? 'Paystack';
     const statusText   = (order.status || '').replace(/_/g, ' ');
 
     doc.font('Sans').fontSize(8.5).fillColor(MUTED)

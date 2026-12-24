@@ -81,6 +81,7 @@ The other files in `sql/` are changes for databases made before them:
 - `2026-10_features.sql` and `2026-10_drops.sql` add the tables and columns for restock alerts, bundles, visit stats, size charts and the drop list. `schema.sql` already includes them, and running them again changes nothing.
 - `seed_content_pages.sql` and the `update_*` files set the About, FAQ and policy page copy and the support address.
 - `normalize_category.sql` tidies category names.
+- `2026-12_manual_payments.sql` lets an order record that it was paid in cash or by mobile money outside Paystack, for the admin's New order form. It's optional, so it isn't in `schema.sql`: without it, the form offers cash on delivery and Paystack, and explains itself if one of the other two is chosen.
 
 Each file says at the top whether it is safe to run more than once.
 
@@ -112,6 +113,16 @@ Vercel also runs three jobs once a day (`vercel.json`). Times are in UTC, which 
 
 To run one by hand on GitHub: Actions → run a scheduled job → Run workflow. It needs a repository secret named `CRON_SECRET`, with the same value as on Vercel.
 
+## Changing an order as an admin
+
+The status menu, the bulk buttons, Edit order, Force status and the cash-on-delivery buttons all follow the rules in `src/utils/orderStatus.js`:
+
+- **Cancelling an unpaid order gives back what it took**, once: stock, store credit, points and the coupon use. A paid order is refunded instead.
+- **A cancelled or refunded order can't be reopened**, because its stock has gone back.
+- **The customer is told once the change is saved**, by email and SMS, when an order is being prepared, shipped or delivered.
+
+New order and Edit order take and return stock the way checkout does (`src/utils/orderItems.js`). Edit order won't change what a paid order cost unless the new total is typed in, or the total of an unpaid order whose payment page is already open.
+
 ## Finding payments that went astray
 
 `node scripts-find-unpaid-payments.mjs` lists two kinds of Paystack order from before the October 2026 checkout fixes:
@@ -124,16 +135,16 @@ It reads `DATABASE_URL` and `PAYSTACK_SECRET_KEY` from `.env` and changes nothin
 
 ```bash
 npm run lint       # ESLint's recommended rules (eslint.config.js)
-npm test           # pricing checks, then the checkout tests in test/
+npm test           # pricing checks, then the tests in test/
 ```
 
-The checkout tests (`test/checkout.test.js`) go through the real order, checkout and webhook routes:
-- order totals, coupons and store credit
-- stock, including two customers buying the last unit at once
-- starting a Paystack payment
-- the webhook and the return check that mark an order paid
+The tests go through the real routes. Among them:
+- `checkout.test.js`: order totals, coupons, store credit, stock (including two customers buying the last unit at once), and the Paystack payment that marks an order paid
+- `order-expiry.test.js` and `money-back.test.js`: releasing unpaid orders, and refunds of every kind
+- `admin-orders.test.js` and `admin-new-order.test.js`: every way an admin can change or place an order, what each gives back, and what the customer is told
+- `abandoned-cart.test.js`: who gets the email about a bag left behind, and that checkout accepts the code in it
 
-Each run builds a throwaway database from `sql/schema.sql` and drops it afterwards. Paystack is replaced by a stand-in, and email and SMS are off. The tests run only when `TEST_DATABASE_URL` points at a PostgreSQL server on this machine; they refuse any other host, so they can't reach the live database:
+Each test file builds a throwaway database from `sql/schema.sql` and drops it afterwards. Paystack, the mail server and the SMS service are replaced by stand-ins. The tests run only when `TEST_DATABASE_URL` points at a PostgreSQL server on this machine; they refuse any other host, so they can't reach the live database:
 
 ```bash
 TEST_DATABASE_URL=postgres://postgres:yourpassword@localhost:5432/postgres npm test

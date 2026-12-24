@@ -10,6 +10,7 @@ import { redeemPoints } from '../utils/loyalty.js';
 import { logger } from '../utils/logger.js';
 import { shippingFor, bundleDiscount, orderTotals } from '../utils/pricing.js';
 import { resolveCoupon } from '../utils/coupons.js';
+import { addOrderItem } from '../utils/orderItems.js';
 import { lookupLimiter } from '../utils/rateLimiter.js';
 
 const featureDisabled = () => Object.assign(new Error('This feature is currently disabled'), { status: 503 });
@@ -213,49 +214,7 @@ router.post(
         }
       }
 
-      for (const it of items.rows) {
-        if (it.is_preorder) {
-          // ── Pre-order: bypass stock; check preorder_limit with row-level lock ─
-          if (it.preorder_limit !== null) {
-            const { rows: [p] } = await c.query(
-              'SELECT preorder_count, preorder_limit FROM products WHERE id = $1 FOR UPDATE',
-              [it.product_id]
-            );
-            if (Number(p.preorder_count) + it.quantity > Number(p.preorder_limit))
-              throw badRequest(`Pre-order limit reached for "${it.name}"`);
-          }
-          await c.query(
-            'UPDATE products SET preorder_count = preorder_count + $1 WHERE id = $2',
-            [it.quantity, it.product_id]
-          );
-          await c.query(
-            `INSERT INTO order_items
-              (order_id, product_name, product_image, quantity, unit_price,
-               variant_description, variant_id, is_preorder, preorder_ships_at)
-             VALUES ($1,$2,$3,$4,$5,$6,$7,true,$8)`,
-            [orderId, it.name, it.images?.[0] ?? null, it.quantity, it.price,
-             `${it.size ?? ''} / ${it.color ?? ''}`.trim(),
-             it.variant_id, it.preorder_ships_at]
-          );
-        } else {
-          // ── Normal: stock check + decrement ─────────────────────────────────
-          // Taken in one conditional update: two orders for the last unit
-          // can't both pass a check made on a stock figure read earlier.
-          const took = await c.query(
-            'UPDATE product_variants SET stock = stock - $1 WHERE id = $2 AND stock >= $1 RETURNING stock',
-            [it.quantity, it.variant_id]
-          );
-          if (!took.rows.length) throw badRequest(`Out of stock: ${it.name}`);
-          await c.query(
-            `INSERT INTO order_items
-              (order_id, product_name, product_image, quantity, unit_price,
-               variant_description, variant_id)
-             VALUES ($1,$2,$3,$4,$5,$6,$7)`,
-            [orderId, it.name, it.images?.[0] ?? null, it.quantity, it.price,
-             `${it.size ?? ''} / ${it.color ?? ''}`.trim(), it.variant_id]
-          );
-        }
-      }
+      for (const it of items.rows) await addOrderItem(c, orderId, it);
 
       if (payment_method === 'cod') {
         await c.query(
@@ -383,6 +342,7 @@ router.get('/user/me', requireAuth, viewAsMiddleware, asyncHandler(async (req, r
       ORDER BY o.created_at DESC`,
     [userId]
   );
+  for (const order of rows) delete order.admin_notes; // the store's own notes
   res.json(rows);
 }));
 
@@ -456,6 +416,7 @@ router.get('/:id', optionalAuth, asyncHandler(async (req, res) => {
   if (req.user && order.user_id && order.user_id !== req.user.id && req.user.role !== 'admin') {
     throw notFound("We couldn't find that order.");
   }
+  delete order.admin_notes; // the store's own notes, not the customer's
   // Joined through product_variants since order_items only stores variant_id — needed so the
   // customer-facing "write a review" action on a delivered order (Account.jsx) knows which
   // product/slug each line item is for and whether this user has already reviewed it.

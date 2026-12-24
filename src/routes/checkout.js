@@ -3,9 +3,9 @@ import { body, validationResult } from 'express-validator';
 import { query } from '../db/index.js';
 import { asyncHandler, badRequest, notFound } from '../utils/helpers.js';
 import { optionalAuth } from '../middleware/auth.js';
-import { initializeTransaction, verifyTransaction } from '../utils/paystackHelper.js';
+import { verifyTransaction } from '../utils/paystackHelper.js';
 import { requireFeature } from '../utils/settingsCache.js';
-import { confirmPayment } from '../utils/payments.js';
+import { confirmPayment, startPayment } from '../utils/payments.js';
 
 const router = express.Router();
 
@@ -45,46 +45,11 @@ router.post(
     // its stock may already be someone else's.
     if (order.status === 'cancelled') throw badRequest('This order has expired. Please place it again.');
 
-    // First init uses the order_number as the Paystack reference (easy manual
-    // correlation). Retries after a prior successful init need a fresh suffixed
-    // reference — Paystack rejects re-initializing a reference it has seen.
-    // Webhook/verify/refund all correlate via the stored paystack_reference
-    // column, so a changed reference stays consistent end-to-end.
-    const reference = order.paystack_reference
-      ? `${order.order_number}-R${Date.now().toString(36)}`
-      : order.order_number;
-    const email = order.email || order.shipping_address?.email;
-    if (!email) throw badRequest('Add an email address so we can send your receipt.');
-
     const CHANNELS = {
       mobile_money: ['mobile_money'],
       card:         ['card', 'bank'],
     };
-    const channels = CHANNELS[payment_method] ?? ['mobile_money', 'card', 'bank'];
-
-    const frontend = process.env.FRONTEND_URL || 'http://localhost:5173';
-
-    const data = await initializeTransaction({
-      email,
-      amount: order.total, // helper converts GHS → pesewas
-      reference,
-      // No &reference= here — Paystack appends its own ?trxref=&reference= to
-      // the callback, and doubling them up produced a messy success URL.
-      callback_url: `${frontend}/order-success?id=${order.id}`,
-      metadata: {
-        order_id: order.id,
-        order_number: order.order_number,
-        custom_fields: [
-          { display_name: 'Order Number', variable_name: 'order_number', value: order.order_number },
-        ],
-      },
-      channels,
-    });
-
-    await query(
-      'UPDATE orders SET paystack_reference = $1 WHERE id = $2',
-      [reference, order.id]
-    );
+    const data = await startPayment(order, CHANNELS[payment_method]);
 
     // The payment journey has genuinely started — NOW it's safe to clear the
     // cart (order creation deliberately no longer does this for Paystack, so a

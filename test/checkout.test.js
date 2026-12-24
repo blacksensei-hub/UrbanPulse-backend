@@ -387,6 +387,24 @@ describe('stock', { skip }, () => {
     assert.deepEqual(results.map(r => r.status).sort(), [201, 400]);
     assert.equal(await stockOf(variantId), 0);
   });
+
+  test('a pre-order takes a place in the run instead of stock, up to its limit', async () => {
+    const { productId, variantId } = await product({ stock: 0 });
+    await db.query("UPDATE products SET is_preorder = true, preorder_limit = 3, preorder_ships_at = '2030-05-01' WHERE id = $1", [productId]);
+    const places = async () => (await db.query('SELECT preorder_count FROM products WHERE id = $1', [productId])).rows[0].preorder_count;
+
+    const { status, body: order } = await placeOrder({ lines: [{ variantId, qty: 2 }] });
+    assert.equal(status, 201);
+    assert.equal(await places(), 2);
+    assert.equal(await stockOf(variantId), 0);
+    const { rows: [line] } = await db.query('SELECT is_preorder, preorder_ships_at, quantity FROM order_items WHERE order_id = $1', [order.id]);
+    assert.deepEqual([line.is_preorder, line.preorder_ships_at !== null, line.quantity], [true, true, 2]);
+
+    const { status: over, body } = await placeOrder({ lines: [{ variantId, qty: 2 }] });
+    assert.equal(over, 400);
+    assert.match(body.error, /Pre-order limit reached/);
+    assert.equal(await places(), 2);
+  });
 });
 
 // ── Starting a payment ───────────────────────────────────────────────

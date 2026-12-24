@@ -5,22 +5,25 @@ import { parse as parseCsv } from 'csv-parse/sync';
 import { body, validationResult } from 'express-validator';
 import { query, tx } from '../db/index.js';
 import jwt from 'jsonwebtoken';
-import { asyncHandler, badRequest, notFound, forbidden } from '../utils/helpers.js';
+import { asyncHandler, badRequest, notFound, forbidden, HttpError } from '../utils/helpers.js';
 import { requireAuth, requireAdmin } from '../middleware/auth.js';
+import { GENERIC_ERROR } from '../middleware/errorHandler.js';
 import { adminLimiter } from '../utils/rateLimiter.js';
 import { logAdminAction } from '../utils/adminLog.js';
 import { sendEmail, emailTemplates } from '../utils/email.js';
-import { sendSMS, smsTemplates } from '../utils/sms.js';
+import { sendSMS } from '../utils/sms.js';
 import { refundTransaction } from '../utils/paystackHelper.js';
-import { checkAndQualifyReferral } from '../utils/referral.js';
+import { checkAndQualifyReferral, generateReferralCode } from '../utils/referral.js';
 import { renderTemplate } from '../utils/templateRenderer.js';
 import crypto from 'crypto';
 import { getSettings, invalidateSettings } from '../utils/settingsCache.js';
 import { runAbandonedCartJob } from '../jobs/abandonedCart.js';
 import { runLoyaltyExpireJob } from '../jobs/loyaltyExpire.js';
 import { awardPointsForOrder, clawbackPointsForOrder } from '../utils/loyalty.js';
-import { lockOrder, refundedSoFar, rollbackPreorderCount, returnCreditSpent, returnPointsRedeemed, releaseUnpaidOrder } from '../utils/refunds.js';
-import { refundPayment } from '../utils/payments.js';
+import { lockOrder, refundedSoFar, rollbackPreorderCount, returnCreditSpent, returnPointsRedeemed } from '../utils/refunds.js';
+import { refundPayment, startPayment } from '../utils/payments.js';
+import { ORDER_STATUSES, statusLabel, setOrderStatus, notifyOrderStatus } from '../utils/orderStatus.js';
+import { variantsById, wholeQuantity, addOrderItem, changeOrderItems, totalsForItems } from '../utils/orderItems.js';
 import { logger } from '../utils/logger.js';
 import { normalizeCategory } from '../utils/category.js';
 import { notifyBackInStock, isMissingTable } from '../utils/stockAlerts.js';
@@ -92,19 +95,6 @@ function checkJobCooldown(jobId) {
   const last = jobLastRun.get(jobId) ?? 0;
   if (Date.now() - last < 60_000) throw badRequest('Job triggered too recently — wait 1 minute');
   jobLastRun.set(jobId, Date.now());
-}
-
-// Builds the shipped-notification template from whatever tracking info is
-// already persisted on the order — used by every path that can send a
-// 'shipped' notification, so any of them sends a complete email as long as a
-// tracking number is on file, not only the request that just set it.
-async function shippedTemplateFor(order) {
-  const cfg = await getSettings();
-  return emailTemplates.shipped(order, order.tracking_number, {
-    carrier: order.tracking_carrier,
-    trackingUrl: order.tracking_url,
-    expressRateGhs: Number(cfg.shipping_express_ghs ?? 80),
-  });
 }
 
 // ───────── Dashboard ─────────
@@ -446,7 +436,7 @@ router.get('/orders', asyncHandler(async (req, res) => {
   const where = conditions.length ? `WHERE ${conditions.join(' AND ')}` : '';
   const { rows } = await query(
     `SELECT o.id, o.order_number, o.total, o.status, o.payment_status, o.payment_method, o.created_at,
-            o.user_id,
+            o.user_id, o.source,
             COALESCE(u.email, o.email) AS customer_email,
             u.name AS user_name
      FROM orders o LEFT JOIN users u ON u.id = o.user_id
@@ -487,262 +477,290 @@ router.get('/orders/:id', asyncHandler(async (req, res) => {
   res.json({ ...order, items, status_history: history, edits });
 }));
 
+// What's wrong with a form, in the words of its first problem.
+function checkForm(req) {
+  const errors = validationResult(req).array();
+  if (errors.length) throw badRequest(errors[0].msg, errors);
+}
+
+// Addresses the way checkout stores them. The admin forms used to send two of
+// the fields as address_line1 and region, which receipts, emails and order
+// tracking don't read. Where an address has both, the admin's is the newer.
+function tidyAddress({ address_line1: line1, region: state, ...address }) {
+  return { ...address, ...(line1 ? { line1 } : {}), ...(state ? { state } : {}) };
+}
+
+const cedis = (v) => `GH₵ ${Number(v).toFixed(2)}`;
+
 // ───────── Manual order creation ─────────
+
+// How sign-up stores an email address (routes/auth.js), or null if it isn't one.
+async function signUpEmail(raw) {
+  const form = { body: { email: raw } };
+  await body('email').isEmail().normalizeEmail().run(form);
+  return validationResult(form).isEmpty() ? form.body.email : null;
+}
+
+// The account a New order goes on. A new email gets an account in the name the
+// admin gives; the customer can set its password with "Forgot password".
+async function customerForOrder(client, { user_id, email, name, phone }) {
+  if (user_id) {
+    const { rows: [u] } = await client.query('SELECT id, email, name, phone FROM users WHERE id=$1', [user_id]);
+    if (!u) throw notFound('Customer not found');
+    return u;
+  }
+  const typed = String(email ?? '').trim();
+  const stored = await signUpEmail(typed);
+  if (!stored) throw badRequest("Enter the customer's email address");
+  const { rows: [known] } = await client.query(
+    `SELECT id, email, name, phone FROM users WHERE LOWER(email) IN (LOWER($1), LOWER($2))
+      ORDER BY LOWER(email) = LOWER($1) DESC LIMIT 1`,
+    [typed, stored]
+  );
+  if (known) return known;
+
+  const fullName = String(name ?? '').trim().slice(0, 100);
+  if (!fullName) throw badRequest('No customer has that email yet. To add them, choose "New customer" and enter their name.');
+  let referralCode;
+  for (let attempt = 0; attempt < 5; attempt++) {
+    referralCode = generateReferralCode();
+    const { rows: [clash] } = await client.query('SELECT 1 FROM users WHERE referral_code = $1', [referralCode]);
+    if (!clash) break;
+  }
+  const { rows: [created] } = await client.query(
+    `INSERT INTO users (email, name, phone, role, referral_code) VALUES ($1,$2,$3,'customer',$4)
+     RETURNING id, email, name, phone`,
+    [stored, fullName, String(phone ?? '').trim().slice(0, 50) || null, referralCode]
+  );
+  return created;
+}
+
+// Emails the customer the link to pay with, and returns it so the admin can
+// also send it another way. If Paystack can't make one, nobody could pay the
+// order, so it's cancelled and its stock goes back.
+async function sendPaymentLink(order) {
+  let url;
+  try {
+    ({ authorization_url: url } = await startPayment(order));
+  } catch (err) {
+    logger.error('Payment link for a manual order failed', { orderId: order.id, err: err.message });
+    await tx(async (c) => setOrderStatus(c, await lockOrder(c, order.id), 'cancelled', { note: 'No payment link could be made' }));
+    throw new HttpError(502, `Paystack couldn't make a payment link, so the order was cancelled and its stock put back. Its reason: ${err.message}`);
+  }
+  const { rows: items } = await query('SELECT product_name, quantity FROM order_items WHERE order_id = $1 ORDER BY id', [order.id]);
+  const emailed = await sendEmail({ to: order.email, ...emailTemplates.paymentLink(order, items, url) })
+    .catch((err) => {
+      logger.error('Payment link email failed', { orderId: order.id, err: err.message });
+      return false;
+    });
+  return { payment_url: url, emailed };
+}
+
+// Each way a New order can be paid, and where that leaves the order. Cash and
+// mobile money are already collected; cash on delivery and Paystack orders
+// then follow the same path as ones placed on the site.
+const MANUAL_PAYMENTS = {
+  cod:         { status: 'awaiting_confirmation', payment_status: 'unpaid', note: 'Order placed for you by our team' },
+  paystack:    { status: 'pending',               payment_status: 'unpaid', note: 'Order placed for you by our team' },
+  manual_cash: { status: 'processing',            payment_status: 'paid',   note: 'Order placed for you by our team, paid in cash' },
+  manual_momo: { status: 'processing',            payment_status: 'paid',   note: 'Order placed for you by our team, paid by mobile money' },
+};
+
+// The database only takes the payment methods it's been told about.
+function explainPaymentMethod(err) {
+  if (err.code === '23514' && /payment_method/.test(err.constraint)) {
+    throw badRequest('Recording cash or mobile money needs a small database update first: sql/2026-12_manual_payments.sql in the backend. Until it has been run, choose Cash on delivery and then mark the cash collected.');
+  }
+  throw err;
+}
+
 router.post(
   '/orders/manual',
-  body('items').isArray({ min: 1 }),
-  body('payment_method').isIn(['cod', 'paystack', 'manual_cash', 'manual_momo']),
-  body('shipping_address').notEmpty(),
+  body('customer', 'Choose a customer').isObject(),
+  body('items', 'Add at least one item').isArray({ min: 1 }),
+  body('items.*', 'Add at least one item').isObject(),
+  body('payment_method', 'Choose how the order is paid').isIn(Object.keys(MANUAL_PAYMENTS)),
+  body('shipping_address', 'Enter the delivery address').isObject(),
   asyncHandler(async (req, res) => {
-    const errors = validationResult(req);
-    if (!errors.isEmpty()) throw badRequest('Validation', errors.array());
-    const { customer, items, shipping_address, payment_method, notes } = req.body;
-    if (!customer) throw badRequest('customer is required');
-    if (!customer.user_id && !customer.email) throw badRequest('customer.user_id or customer.email is required');
-
-    // ── Resolve user_id ──────────────────────────────────────────────────────
-    let userId;
-    if (customer.user_id) {
-      const { rows: [u] } = await query('SELECT id FROM users WHERE id=$1', [customer.user_id]);
-      if (!u) throw notFound('Customer not found');
-      userId = u.id;
-    } else {
-      const { rows: [u] } = await query('SELECT id FROM users WHERE LOWER(email)=LOWER($1)', [customer.email]);
-      if (u) {
-        userId = u.id;
-      } else {
-        let referralCode;
-        for (let i = 0; i < 10; i++) {
-          const code = Math.random().toString(36).toUpperCase().slice(2, 8);
-          const { rows: [exists] } = await query('SELECT 1 FROM users WHERE referral_code=$1', [code]);
-          if (!exists) { referralCode = code; break; }
-        }
-        const { rows: [newUser] } = await query(
-          'INSERT INTO users (email, name, phone, role, referral_code) VALUES ($1,$2,$3,$4,$5) RETURNING id',
-          [customer.email, customer.name ?? null, customer.phone ?? null, 'customer', referralCode]
-        );
-        userId = newUser.id;
-      }
+    checkForm(req);
+    const { customer, items, payment_method, notes } = req.body;
+    const { status, payment_status, note } = MANUAL_PAYMENTS[payment_method];
+    if (payment_method === 'paystack') {
+      const { feature_paystack: enabled } = await getSettings();
+      if (enabled === false || enabled === 'false') throw badRequest('Paystack payments are switched off in Settings');
     }
 
-    // ── Build order atomically ────────────────────────────────────────────────
-    const result = await tx(async (client) => {
-      let subtotal = 0;
-      const resolvedItems = [];
+    // One transaction: if anything can't be done, no order, no new account and
+    // no stock taken.
+    const order = await tx(async (client) => {
+      const buyer = await customerForOrder(client, customer);
+      const variants = await variantsById(client, items.map((item) => item.variant_id));
+      const lines = items.map(({ variant_id, quantity }) => {
+        const variant = variants.get(Number(variant_id));
+        if (!variant) throw badRequest("One of those products isn't in the store any more");
+        return { ...variant, quantity: wholeQuantity(quantity) };
+      }).sort((a, b) => a.variant_id - b.variant_id);
+      // The total the form shows: the items, with no delivery fee or VAT.
+      const total = lines.reduce((sum, line) => sum + Number(line.price) * line.quantity, 0).toFixed(2);
+      const address = tidyAddress(req.body.shipping_address);
+      address.name ||= buyer.name;
+      address.phone ||= buyer.phone;
 
-      for (const item of items) {
-        const { rows: [v] } = await client.query(
-          `SELECT pv.id, pv.stock, COALESCE(pv.price_adjustment,0) AS adj, p.price
-           FROM product_variants pv JOIN products p ON pv.product_id=p.id
-           WHERE pv.id=$1 FOR UPDATE`,
-          [item.variant_id]
-        );
-        if (!v) throw badRequest(`Variant ${item.variant_id} not found`);
-        if (v.stock < item.quantity) throw badRequest(`Insufficient stock for variant ${item.variant_id}`);
-        const unit_price = Number(v.price) + Number(v.adj);
-        subtotal += unit_price * item.quantity;
-        resolvedItems.push({ variant_id: item.variant_id, quantity: item.quantity, unit_price });
-        await client.query('UPDATE product_variants SET stock=stock-$1 WHERE id=$2', [item.quantity, item.variant_id]);
-      }
-
-      const payment_status = ['manual_cash', 'manual_momo'].includes(payment_method) ? 'paid' : 'pending';
-      const status = payment_method === 'cod' ? 'awaiting_confirmation' : 'processing';
-      const orderNumber = `ORD-M-${Date.now().toString(36).toUpperCase()}`;
-
-      const { rows: [order] } = await client.query(
-        `INSERT INTO orders (user_id, email, order_number, total, status, payment_status, payment_method,
+      const { rows: [created] } = await client.query(
+        `INSERT INTO orders (user_id, email, order_number, subtotal, total, status, payment_status, payment_method,
            shipping_address, source, created_by_admin_id, admin_notes)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'admin_manual',$9,$10) RETURNING *`,
-        [userId, customer.email ?? null, orderNumber, subtotal, status, payment_status,
-         payment_method, shipping_address, req.user.id, notes ?? null]
-      );
-
-      for (const item of resolvedItems) {
-        await client.query(
-          'INSERT INTO order_items (order_id, variant_id, quantity, unit_price) VALUES ($1,$2,$3,$4)',
-          [order.id, item.variant_id, item.quantity, item.unit_price]
-        );
-      }
-
+         VALUES ($1,$2,$3,$4,$4,$5,$6,$7,$8,'admin_manual',$9,$10) RETURNING *`,
+        [buyer.id, String(customer.email ?? '').trim() || buyer.email, `ORD-M-${Date.now().toString(36).toUpperCase()}`,
+         total, status, payment_status, payment_method, address, req.user.id, notes || null]
+      ).catch(explainPaymentMethod);
+      for (const line of lines) await addOrderItem(client, created.id, line);
       await client.query(
         'INSERT INTO order_status_history (order_id, status, note) VALUES ($1,$2,$3)',
-        [order.id, status, 'Manual order created by admin']
+        [created.id, status, note]
       );
-
-      return order;
+      if (payment_status === 'paid') await awardPointsForOrder(client, created);
+      return created;
     });
 
     await logAdminAction(req.user.id, 'order.manual_create',
-      { order_id: result.id, user_id: userId, payment_method }, req.ip);
-
-    res.status(201).json({ ok: true, order: result });
+      { order_id: order.id, user_id: order.user_id, payment_method }, req.ip);
+    if (payment_status === 'paid') {
+      await checkAndQualifyReferral(order.id, order.user_id)
+        .catch((err) => logger.error('Referral qualify check failed', { orderId: order.id, err: err.message }));
+    }
+    const link = payment_method === 'paystack' ? await sendPaymentLink(order) : {};
+    res.status(201).json({ ok: true, order, ...link });
   })
 );
 
 // ───────── Edit order ─────────
+
+// Adds to an order's edit log, which only admins see. The two values are jsonb,
+// so they go in as JSON text: Postgres refuses a bare word like shipped.
+async function logOrderEdits(client, orderId, edits, reason, adminId) {
+  const json = (value) => (value == null ? null : JSON.stringify(value));
+  for (const { field, before, after } of edits) {
+    await client.query(
+      'INSERT INTO order_edits (order_id, field, before_value, after_value, reason, admin_id) VALUES ($1,$2,$3,$4,$5,$6)',
+      [orderId, field, json(before), json(after), reason, adminId]
+    );
+  }
+}
+
+// Stops a new total that would leave the order at odds with the money. `typed`
+// is whether the admin gave it, rather than it following from the items.
+function checkNewTotal(order, total, typed) {
+  const was = Number(order.total);
+  const change = `from ${cedis(was)} to ${cedis(total)}`;
+  // Refunds are worked out from what a paid order cost.
+  if (order.payment_status === 'paid' && !typed) {
+    throw badRequest(`This order is paid, and this would change its total ${change}. `
+      + `Type ${was.toFixed(2)} as the total to keep what was paid, then refund or collect the difference separately.`);
+  }
+  // The payment page the customer was given goes on asking for the old total.
+  // Paying less than the new one isn't accepted (utils/payments.js), and paying
+  // more would overcharge them.
+  if (order.payment_status === 'unpaid' && order.paystack_reference) {
+    throw badRequest(`The customer's payment page asks for ${cedis(was)}, so the total can't change ${change} now. `
+      + `Type ${was.toFixed(2)} as the total to keep it, or cancel this order and place a new one.`);
+  }
+  if (total < 0) {
+    throw badRequest('Those items come to less than the discount and store credit used on this order — cancel it and place a new one instead');
+  }
+}
+
 router.put(
   '/orders/:id/edit',
-  body('reason').notEmpty(),
+  body('reason', 'Give a reason for the change').isString().trim().notEmpty(),
+  body('status', 'Choose a status from the list').optional().isIn(ORDER_STATUSES),
+  body('shipping_address', 'Enter the delivery address').optional().isObject(),
+  body('items', 'Those item changes could not be read').optional().isArray(),
+  body('items.*', 'Those item changes could not be read').isObject(),
+  body('total_override', 'The total must be 0 or more').optional({ values: 'null' }).isFloat({ min: 0 }),
   asyncHandler(async (req, res) => {
-    const errors = validationResult(req);
-    if (!errors.isEmpty()) throw badRequest('reason is required', errors.array());
+    checkForm(req);
     const { shipping_address, status, admin_notes, items, total_override, reason } = req.body;
-    const orderId = Number(req.params.id);
 
-    const { rows: [order] } = await query('SELECT * FROM orders WHERE id=$1', [orderId]);
-    if (!order) throw notFound('Order not found');
+    const { order, edits, moved } = await tx(async (client) => {
+      const before = await lockOrder(client, req.params.id);
+      if (!before) throw notFound('Order not found');
+      const edits = [];
 
-    const edits = [];
-
-    await tx(async (client) => {
-      if (shipping_address !== undefined) {
-        edits.push({ field_name: 'shipping_address', before_value: order.shipping_address, after_value: shipping_address });
-        await client.query('UPDATE orders SET shipping_address=$1 WHERE id=$2', [shipping_address, orderId]);
-      }
-
-      if (status !== undefined && status !== order.status) {
-        if (status === 'cancelled' && order.payment_status === 'paid') {
-          throw badRequest('Cannot cancel a paid order — use Refund instead');
-        }
-        edits.push({ field_name: 'status', before_value: order.status, after_value: status });
-        await client.query('UPDATE orders SET status=$1, updated_at=NOW() WHERE id=$2', [status, orderId]);
-        await client.query(
-          'INSERT INTO order_status_history (order_id, status, note) VALUES ($1,$2,$3)',
-          [orderId, status, `Force-set by admin: ${reason}`]
-        );
-        const NOTIFY_ON = new Set(['paid', 'processing', 'shipped', 'delivered', 'cancelled', 'refunded']);
-        if (NOTIFY_ON.has(status)) {
-          const email = order.email || order.shipping_address?.email;
-          // `order` here still has the pre-update tracking columns, which is fine —
-          // this route never edits tracking data itself, only status/address/items.
-          const tpl = status === 'shipped' ? await shippedTemplateFor(order) : emailTemplates[status]?.(order);
-          if (email && tpl) sendEmail({ to: email, ...tpl })
-            .catch((err) => logger.error('Order status-change email failed', { orderId: order.id, status, err: err.message }));
-        }
+      if (shipping_address) {
+        const address = tidyAddress(shipping_address);
+        edits.push({ field: 'shipping_address', before: before.shipping_address, after: address });
+        await client.query('UPDATE orders SET shipping_address=$1 WHERE id=$2', [address, before.id]);
       }
 
       if (admin_notes) {
         const ts = new Date().toISOString();
-        const appended = (order.admin_notes ?? '') + `\n[${ts}] ${req.user.name ?? 'Admin'}: ${admin_notes}`;
-        edits.push({ field_name: 'admin_notes', before_value: order.admin_notes, after_value: appended });
-        await client.query('UPDATE orders SET admin_notes=$1 WHERE id=$2', [appended, orderId]);
+        const appended = (before.admin_notes ?? '') + `\n[${ts}] ${req.user.name ?? 'Admin'}: ${admin_notes}`;
+        edits.push({ field: 'admin_notes', before: before.admin_notes, after: appended });
+        await client.query('UPDATE orders SET admin_notes=$1 WHERE id=$2', [appended, before.id]);
       }
 
-      if (total_override !== undefined) {
-        edits.push({ field_name: 'total', before_value: order.total, after_value: total_override });
-        await client.query('UPDATE orders SET total=$1 WHERE id=$2', [total_override, orderId]);
-      }
-
-      let itemsChanged = false;
+      let total = Number(total_override ?? before.total);
       if (items?.length) {
-        for (const item of items) {
-          if (item.action === 'remove') {
-            const { rows: [oi] } = await client.query(
-              'SELECT quantity, variant_id FROM order_items WHERE id=$1 AND order_id=$2',
-              [item.order_item_id, orderId]
-            );
-            if (!oi) throw badRequest(`order_item ${item.order_item_id} not found`);
-            await client.query('DELETE FROM order_items WHERE id=$1', [item.order_item_id]);
-            await client.query('UPDATE product_variants SET stock=stock+$1 WHERE id=$2', [oi.quantity, oi.variant_id]);
-            edits.push({ field_name: 'items', before_value: { removed: item.order_item_id, qty: oi.quantity }, after_value: null });
-          } else if (item.action === 'add') {
-            const { rows: [v] } = await client.query(
-              'SELECT stock, COALESCE(price_adjustment,0) AS adj FROM product_variants WHERE id=$1 FOR UPDATE',
-              [item.variant_id]
-            );
-            if (!v) throw badRequest(`variant ${item.variant_id} not found`);
-            if (v.stock < item.quantity) throw badRequest(`Insufficient stock for variant ${item.variant_id}`);
-            const { rows: [p] } = await client.query(
-              'SELECT p.price FROM products p JOIN product_variants pv ON pv.product_id=p.id WHERE pv.id=$1',
-              [item.variant_id]
-            );
-            const unit_price = Number(p.price) + Number(v.adj);
-            await client.query(
-              'INSERT INTO order_items (order_id, variant_id, quantity, unit_price) VALUES ($1,$2,$3,$4)',
-              [orderId, item.variant_id, item.quantity, unit_price]
-            );
-            await client.query('UPDATE product_variants SET stock=stock-$1 WHERE id=$2', [item.quantity, item.variant_id]);
-            edits.push({ field_name: 'items', before_value: null, after_value: { added: item.variant_id, qty: item.quantity } });
-          } else if (item.action === 'update_qty') {
-            const { rows: [oi] } = await client.query(
-              'SELECT quantity, variant_id FROM order_items WHERE id=$1 AND order_id=$2 FOR UPDATE',
-              [item.order_item_id, orderId]
-            );
-            if (!oi) throw badRequest(`order_item ${item.order_item_id} not found`);
-            const delta = item.quantity - oi.quantity;
-            if (delta > 0) {
-              const { rows: [v] } = await client.query('SELECT stock FROM product_variants WHERE id=$1', [oi.variant_id]);
-              if (v.stock < delta) throw badRequest('Insufficient stock');
-              await client.query('UPDATE product_variants SET stock=stock-$1 WHERE id=$2', [delta, oi.variant_id]);
-            } else if (delta < 0) {
-              await client.query('UPDATE product_variants SET stock=stock+$1 WHERE id=$2', [Math.abs(delta), oi.variant_id]);
-            }
-            await client.query('UPDATE order_items SET quantity=$1 WHERE id=$2', [item.quantity, item.order_item_id]);
-            edits.push({ field_name: 'items', before_value: { id: item.order_item_id, qty: oi.quantity }, after_value: { id: item.order_item_id, qty: item.quantity } });
-          }
-          itemsChanged = true;
+        // Its stock has gone back, so taking items off again would give it back twice.
+        if (before.status === 'cancelled' || before.payment_status === 'refunded') {
+          throw badRequest(`This order was ${before.status === 'cancelled' ? 'cancelled' : 'refunded'} and its stock put back, so its items can't change — place a new order instead`);
         }
-
-        if (itemsChanged && total_override === undefined) {
-          const { rows: [sums] } = await client.query(
-            'SELECT SUM(unit_price * quantity) AS subtotal FROM order_items WHERE order_id=$1',
-            [orderId]
-          );
-          const new_total = Number(sums.subtotal ?? 0) + Number(order.shipping ?? 0) + Number(order.tax ?? 0) - Number(order.discount ?? 0);
-          await client.query('UPDATE orders SET total=$1 WHERE id=$2', [new_total, orderId]);
-        }
+        const changed = await changeOrderItems(client, before, items);
+        edits.push(...changed.map((line) => ({ field: 'items', ...line })));
+        const sums = await totalsForItems(client, before);
+        await client.query('UPDATE orders SET subtotal=$1, tax=$2 WHERE id=$3', [sums.subtotal, sums.tax, before.id]);
+        total = Number(total_override ?? sums.total);
       }
 
-      for (const e of edits) {
-        await client.query(
-          'INSERT INTO order_edits (order_id, field, before_value, after_value, reason, admin_id) VALUES ($1,$2,$3,$4,$5,$6)',
-          [orderId, e.field_name, e.before_value, e.after_value, reason, req.user.id]
-        );
+      if (total !== Number(before.total)) {
+        checkNewTotal(before, total, total_override != null);
+        edits.push({ field: 'total', before: Number(before.total), after: total });
+        await client.query('UPDATE orders SET total=$1 WHERE id=$2', [total, before.id]);
       }
+
+      // Last, so cancelling gives back the items the order ends up with.
+      const moved = status !== undefined && status !== before.status;
+      if (moved) {
+        edits.push({ field: 'status', before: before.status, after: status });
+        await setOrderStatus(client, before, status);
+      }
+
+      await logOrderEdits(client, before.id, edits, reason, req.user.id);
+      const { rows: [order] } = await client.query('SELECT * FROM orders WHERE id=$1', [before.id]);
+      return { order, edits, moved };
     });
 
     await logAdminAction(req.user.id, 'order.edit',
-      { id: orderId, fields: edits.map(e => e.field_name), reason }, req.ip);
-    const { rows: [updated] } = await query('SELECT * FROM orders WHERE id=$1', [orderId]);
-    res.json({ ok: true, order: updated });
+      { id: order.id, fields: edits.map((e) => e.field), reason }, req.ip);
+    if (moved) await notifyOrderStatus(order);
+    res.json({ ok: true, order });
   })
 );
 
 // ───────── Force order status ─────────
+// Follows the same rules as the status menu (utils/orderStatus.js): what those
+// refuse would lose stock or money. What it adds is a reason, kept in the
+// order's edit log. The reason is the store's own, so it isn't put in the
+// status history, which the customer can read.
 router.post(
   '/orders/:id/force-status',
-  body('status').isIn(['pending', 'awaiting_confirmation', 'paid', 'processing', 'shipped', 'delivered', 'cancelled', 'refunded']),
-  body('reason').notEmpty(),
+  body('status', 'Choose a status from the list').isIn(ORDER_STATUSES),
+  body('reason', 'Give a reason for the change').isString().trim().notEmpty(),
   asyncHandler(async (req, res) => {
-    const errors = validationResult(req);
-    if (!errors.isEmpty()) throw badRequest('Validation', errors.array());
+    checkForm(req);
     const { status, reason } = req.body;
-    const orderId = Number(req.params.id);
-    const { rows: [order] } = await query('SELECT * FROM orders WHERE id=$1', [orderId]);
-    if (!order) throw notFound('Order not found');
 
-    await tx(async (client) => {
-      await client.query('UPDATE orders SET status=$1, updated_at=NOW() WHERE id=$2', [status, orderId]);
-      await client.query(
-        'INSERT INTO order_status_history (order_id, status, note) VALUES ($1,$2,$3)',
-        [orderId, status, `Force-set by admin: ${reason}`]
-      );
-      await client.query(
-        'INSERT INTO order_edits (order_id, field, before_value, after_value, reason, admin_id) VALUES ($1,$2,$3,$4,$5,$6)',
-        [orderId, 'status', order.status, status, reason, req.user.id]
-      );
-      if (['cancelled', 'refunded'].includes(status) && order.payment_status === 'paid') {
-        await clawbackPointsForOrder(client, orderId);
-      }
+    const { from, order } = await tx(async (client) => {
+      const before = await lockOrder(client, req.params.id);
+      if (!before) throw notFound('Order not found');
+      if (before.status === status) throw badRequest(`This order is already ${statusLabel(status)}`);
+      const order = await setOrderStatus(client, before, status);
+      await logOrderEdits(client, order.id, [{ field: 'status', before: before.status, after: status }], reason, req.user.id);
+      return { from: before.status, order };
     });
 
-    const email = order.email || order.shipping_address?.email;
-    const tpl = status === 'shipped' ? await shippedTemplateFor(order) : emailTemplates[status]?.(order);
-    if (email && tpl) sendEmail({ to: email, ...tpl })
-      .catch((err) => logger.error('Force-status email failed', { orderId, status, err: err.message }));
-
-    await logAdminAction(req.user.id, 'order.force_status',
-      { id: orderId, from: order.status, to: status, reason }, req.ip);
+    await logAdminAction(req.user.id, 'order.force_status', { id: order.id, from, to: status, reason }, req.ip);
+    await notifyOrderStatus(order);
     res.json({ ok: true });
   })
 );
@@ -808,68 +826,20 @@ router.post(
 
 router.put(
   '/orders/:id/status',
-  body('status').isIn(['pending','awaiting_confirmation','paid','processing','shipped','delivered','cancelled','refunded']),
+  body('status').isIn(ORDER_STATUSES),
   body('tracking_number').optional().isString(),
   asyncHandler(async (req, res) => {
     const errors = validationResult(req);
     if (!errors.isEmpty()) throw badRequest('Validation', errors.array());
-    const updatedOrder = await tx(async (c) => {
+    const { status, note, tracking_number: trackingNumber } = req.body;
+    const order = await tx(async (c) => {
       const existing = await lockOrder(c, req.params.id);
-      if (!existing) throw notFound();
-      if (req.body.status === 'cancelled' && existing.payment_status === 'paid') {
-        throw badRequest('Cannot cancel a paid order — use Refund instead');
-      }
-      // Cancelling gave the order's stock, credit and coupon use back, so
-      // reopening it here would sell stock it no longer holds.
-      if (existing.status === 'cancelled' && req.body.status !== 'cancelled') {
-        throw badRequest('A cancelled order cannot be reopened — place a new order instead');
-      }
-      // Only touches tracking_number when a value is actually provided — never
-      // clears a previously-persisted one on an unrelated status change.
-      const { rows } = req.body.tracking_number
-        ? await c.query(
-            'UPDATE orders SET status = $1, tracking_number = $3 WHERE id = $2 RETURNING *',
-            [req.body.status, req.params.id, req.body.tracking_number]
-          )
-        : await c.query(
-            'UPDATE orders SET status = $1 WHERE id = $2 RETURNING *',
-            [req.body.status, req.params.id]
-          );
-      if (!rows[0]) throw notFound();
-      const ord = rows[0];
-      await c.query(
-        'INSERT INTO order_status_history (order_id, status, note) VALUES ($1, $2, $3)',
-        [ord.id, ord.status, req.body.note ?? null]
-      );
-      // An order cancelled before it was paid (an abandoned Paystack payment,
-      // say) gives back what placing it took: stock, credit and coupon use.
-      if (ord.status === 'cancelled' && !['cancelled', 'refunded'].includes(existing.status)
-          && !['paid', 'refunded'].includes(existing.payment_status)) {
-        await releaseUnpaidOrder(c, existing);
-      }
-      // `payment_status` isn't touched by this UPDATE, so `ord.payment_status` here is still
-      // the pre-update value — safe to use directly as the "was this a paid order" check.
-      if (['cancelled', 'refunded'].includes(ord.status) && ord.payment_status === 'paid') {
-        await clawbackPointsForOrder(c, ord.id);
-      }
-      return ord;
+      if (!existing) throw notFound("We couldn't find that order.");
+      return setOrderStatus(c, existing, status, { note, trackingNumber });
     });
-    await logAdminAction(req.user.id, 'order.status', { id: updatedOrder.id, status: updatedOrder.status }, req.ip);
-    const NOTIFY_ON = new Set(['paid', 'processing', 'shipped', 'delivered']);
-    if (NOTIFY_ON.has(updatedOrder.status)) {
-      const email = updatedOrder.email || updatedOrder.shipping_address?.email;
-      const phone = updatedOrder.phone || updatedOrder.shipping_address?.phone;
-      const tpl = updatedOrder.status === 'shipped'
-        ? await shippedTemplateFor(updatedOrder)
-        : emailTemplates[updatedOrder.status]?.(updatedOrder);
-      if (email && tpl) sendEmail({ to: email, ...tpl })
-        .catch((err) => logger.error('Order status-change email failed', { orderId: updatedOrder.id, status: updatedOrder.status, err: err.message }));
-      if (phone && smsTemplates[updatedOrder.status]) {
-        sendSMS({ to: phone, message: smsTemplates[updatedOrder.status](updatedOrder) })
-          .catch((err) => logger.error('Order status-change SMS failed', { orderId: updatedOrder.id, status: updatedOrder.status, err: err.message }));
-      }
-    }
-    res.json(updatedOrder);
+    await logAdminAction(req.user.id, 'order.status', { id: order.id, status: order.status }, req.ip);
+    await notifyOrderStatus(order);
+    res.json(order);
   })
 );
 
@@ -882,7 +852,7 @@ router.post('/orders/:id/refund', asyncHandler(async (req, res) => {
     const order = await lockOrder(c, req.params.id);
     if (!order) throw notFound("We couldn't find that order.");
     if (order.payment_status !== 'paid') throw badRequest('Order is not in paid status');
-    if (!order.paystack_reference) throw badRequest('No payment reference on record');
+    if (!order.paystack_reference) throw badRequest("This order wasn't paid through Paystack — use Manual refund on its page instead");
     const amount = +(Number(order.total) - await refundedSoFar(c, order.id)).toFixed(2);
     if (amount <= 0) throw badRequest('This order has already been refunded in full');
     await c.query(`UPDATE orders SET payment_status = 'refunded', status = 'refunded' WHERE id = $1`, [order.id]);
@@ -1015,72 +985,38 @@ router.post('/orders/:id/refund-done', asyncHandler(async (req, res) => {
 
 // ── COD: confirm order ──
 router.post('/orders/:id/confirm-cod', asyncHandler(async (req, res) => {
-  const { rows } = await query('SELECT * FROM orders WHERE id = $1', [req.params.id]);
-  const order = rows[0];
-  if (!order) throw notFound("We couldn't find that order.");
-  if (order.payment_method !== 'cod') throw badRequest('Not a COD order');
-  if (order.status !== 'awaiting_confirmation') throw badRequest('Order is not awaiting confirmation');
-
-  const { rows: updated } = await query(
-    `UPDATE orders SET status = 'processing' WHERE id = $1 RETURNING *`,
-    [req.params.id]
-  );
-  await query(
-    'INSERT INTO order_status_history (order_id, status, note) VALUES ($1,$2,$3)',
-    [order.id, 'processing', 'COD order confirmed by admin']
-  );
+  const order = await tx(async (c) => {
+    const existing = await lockOrder(c, req.params.id);
+    if (!existing) throw notFound("We couldn't find that order.");
+    if (existing.payment_method !== 'cod') throw badRequest('Not a COD order');
+    if (existing.status !== 'awaiting_confirmation') throw badRequest('Order is not awaiting confirmation');
+    return setOrderStatus(c, existing, 'processing', { note: 'COD order confirmed by admin' });
+  });
   await logAdminAction(req.user.id, 'order.cod.confirm', { id: order.id }, req.ip);
-
-  const email = order.email || order.shipping_address?.email;
-  const phone = order.phone || order.shipping_address?.phone;
-  const tpl = emailTemplates.processing?.(updated[0]);
-  if (email && tpl) sendEmail({ to: email, ...tpl })
-    .catch((err) => logger.error('COD confirm email failed', { orderId: order.id, err: err.message }));
-  if (phone && smsTemplates.processing) {
-    sendSMS({ to: phone, message: smsTemplates.processing(updated[0]) })
-      .catch((err) => logger.error('COD confirm SMS failed', { orderId: order.id, err: err.message }));
-  }
-  res.json(updated[0]);
+  await notifyOrderStatus(order);
+  res.json(order);
 }));
 
 // ── COD: mark cash collected ──
 router.post('/orders/:id/mark-paid', asyncHandler(async (req, res) => {
-  const { rows } = await query('SELECT * FROM orders WHERE id = $1', [req.params.id]);
-  const order = rows[0];
-  if (!order) throw notFound("We couldn't find that order.");
-  if (order.payment_method !== 'cod') throw badRequest('Not a COD order');
-  if (order.payment_status === 'paid') throw badRequest('Already marked as paid');
-
-  const updatedOrder = await tx(async (c) => {
-    const { rows: updated } = await c.query(
-      `UPDATE orders SET payment_status = 'paid', status = 'delivered'
-       WHERE id = $1 AND payment_status <> 'paid' RETURNING *`,
-      [req.params.id]
+  const { order, delivered } = await tx(async (c) => {
+    const existing = await lockOrder(c, req.params.id);
+    if (!existing) throw notFound("We couldn't find that order.");
+    if (existing.payment_method !== 'cod') throw badRequest('Not a COD order');
+    if (existing.payment_status === 'paid') throw badRequest('Already marked as paid');
+    await setOrderStatus(c, existing, 'delivered', { note: 'Cash collected on delivery' });
+    const { rows: [paid] } = await c.query(
+      `UPDATE orders SET payment_status = 'paid' WHERE id = $1 RETURNING *`,
+      [existing.id]
     );
-    const ord = updated[0];
-    if (!ord) throw badRequest('Already marked as paid');
-    await c.query(
-      'INSERT INTO order_status_history (order_id, status, note) VALUES ($1,$2,$3)',
-      [ord.id, 'delivered', 'Cash collected on delivery']
-    );
-    await awardPointsForOrder(c, ord);
-    return ord;
+    await awardPointsForOrder(c, paid);
+    return { order: paid, delivered: existing.status !== 'delivered' };
   });
-
-  await logAdminAction(req.user.id, 'order.cod.paid', { id: updatedOrder.id }, req.ip);
-
-  const email = updatedOrder.email || updatedOrder.shipping_address?.email;
-  const phone = updatedOrder.phone || updatedOrder.shipping_address?.phone;
-  const tpl = emailTemplates.delivered?.(updatedOrder);
-  if (email && tpl) sendEmail({ to: email, ...tpl })
-    .catch((err) => logger.error('COD mark-paid email failed', { orderId: updatedOrder.id, err: err.message }));
-  if (phone && smsTemplates.delivered) {
-    sendSMS({ to: phone, message: smsTemplates.delivered(updatedOrder) })
-      .catch((err) => logger.error('COD mark-paid SMS failed', { orderId: updatedOrder.id, err: err.message }));
-  }
-  await checkAndQualifyReferral(updatedOrder.id, updatedOrder.user_id)
-    .catch((err) => logger.error('Referral qualify check failed', { orderId: updatedOrder.id, err: err.message }));
-  res.json(updatedOrder);
+  await logAdminAction(req.user.id, 'order.cod.paid', { id: order.id }, req.ip);
+  if (delivered) await notifyOrderStatus(order); // already told, if it was marked delivered first
+  await checkAndQualifyReferral(order.id, order.user_id)
+    .catch((err) => logger.error('Referral qualify check failed', { orderId: order.id, err: err.message }));
+  res.json(order);
 }));
 
 // ── COD: cancel + restore stock ──
@@ -1088,26 +1024,16 @@ router.post('/orders/:id/cancel-cod', asyncHandler(async (req, res) => {
   // With the order locked, a second click waits and then finds it cancelled,
   // so stock, credit and the coupon use come back once.
   const order = await tx(async (c) => {
-    const order = await lockOrder(c, req.params.id);
-    if (!order) throw notFound("We couldn't find that order.");
-    if (order.payment_method !== 'cod') throw badRequest('Not a COD order');
-    if (!['awaiting_confirmation', 'processing'].includes(order.status)) {
+    const existing = await lockOrder(c, req.params.id);
+    if (!existing) throw notFound("We couldn't find that order.");
+    if (existing.payment_method !== 'cod') throw badRequest('Not a COD order');
+    if (!['awaiting_confirmation', 'processing'].includes(existing.status)) {
       throw badRequest('Order cannot be cancelled in its current state');
     }
-    if (order.payment_status === 'paid') throw badRequest('Cannot cancel a paid order');
-
-    await c.query(`UPDATE orders SET status = 'cancelled' WHERE id = $1`, [order.id]);
-    await releaseUnpaidOrder(c, order);
-    await c.query(
-      'INSERT INTO order_status_history (order_id, status, note) VALUES ($1,$2,$3)',
-      [order.id, 'cancelled', 'COD order cancelled — stock restored']
-    );
-    return order;
+    return setOrderStatus(c, existing, 'cancelled', { note: 'COD order cancelled — stock restored' });
   });
-
   await logAdminAction(req.user.id, 'order.cod.cancel', { id: order.id }, req.ip);
-  const { rows: updated } = await query('SELECT * FROM orders WHERE id = $1', [order.id]);
-  res.json(updated[0]);
+  res.json(order);
 }));
 
 // ───────── Users ─────────
@@ -1406,15 +1332,15 @@ router.post('/returns/:id/reject', asyncHandler(async (req, res) => {
   if (ret.status !== 'requested') throw badRequest(`Cannot reject a return with status '${ret.status}'`);
 
   const { rows: [updated] } = await query(
-    `UPDATE returns SET status = 'rejected', rejected_at = NOW(), admin_note = $1
-     WHERE id = $2 RETURNING *`,
+    `UPDATE returns SET status = 'rejected', admin_note = $1 WHERE id = $2 RETURNING *`,
     [admin_note ?? null, req.params.id]
   );
   await logAdminAction(req.user.id, 'return.reject', { id: ret.id, rma: ret.rma_number }, req.ip);
 
   const { rows: [customer] } = await query('SELECT email, name FROM users WHERE id = $1', [ret.user_id]);
   if (customer?.email) {
-    sendEmail({ to: customer.email, ...emailTemplates.returnRejected(updated) })
+    // Awaited: on serverless the function can stop as soon as it responds.
+    await sendEmail({ to: customer.email, ...emailTemplates.returnRejected(updated) })
       .catch((err) => logger.error('Return-rejected email failed', { returnId: ret.id, rma: ret.rma_number, err: err.message }));
   }
 
@@ -1434,6 +1360,9 @@ router.post('/returns/:id/receive', asyncHandler(async (req, res) => {
 
   res.json(updated);
 }));
+
+// Money handed over in person goes back the same way, not through Paystack.
+const PAID_IN_PERSON = ['cod', 'manual_cash', 'manual_momo'];
 
 router.post('/returns/:id/refund', asyncHandler(async (req, res) => {
   const { refund_amount_ghs, restock } = req.body;
@@ -1456,7 +1385,7 @@ router.post('/returns/:id/refund', asyncHandler(async (req, res) => {
     const maxRefund = Number(order.total) - await refundedSoFar(c, order.id);
     if (amount > maxRefund + 0.001) // float tolerance
       throw badRequest(`Refund amount exceeds maximum of GH₵ ${maxRefund.toFixed(2)} for this order`);
-    if (ret.resolution === 'refund' && order.payment_method !== 'cod' && !order.paystack_reference)
+    if (ret.resolution === 'refund' && !PAID_IN_PERSON.includes(order.payment_method) && !order.paystack_reference)
       throw badRequest('No Paystack reference found on this order');
     const claimed = await c.query(
       `UPDATE returns SET status = 'refunded', refunded_at = NOW(), refund_amount_ghs = $1
@@ -1468,7 +1397,7 @@ router.post('/returns/:id/refund', asyncHandler(async (req, res) => {
   });
 
   // Paystack after the claim is committed — never hold a pg lock during an external HTTP call
-  if (ret.resolution === 'refund' && order.payment_method !== 'cod') {
+  if (ret.resolution === 'refund' && !PAID_IN_PERSON.includes(order.payment_method)) {
     try {
       await refundTransaction(order.paystack_reference, amount);
     } catch (err) {
@@ -2246,57 +2175,56 @@ router.get('/activity', asyncHandler(async (req, res) => {
 
 // ── Bulk Actions ──────────────────────────────────────────────────────────────
 
+// Why one row of a bulk action failed, for the admin to read. A refusal
+// explains itself; anything else is logged, never shown as a database error.
+function bulkFailure(id, err) {
+  if (err instanceof HttpError) return { id, reason: err.message };
+  logger.error('Bulk action failed for one row', { id, err: err.message, code: err.code });
+  // Foreign key violation: deleting something that other rows point to.
+  if (err.code === '23503') return { id, reason: "Something else in the store still uses it, so it can't be deleted" };
+  return { id, reason: GENERIC_ERROR };
+}
+
+const BULK_ORDER_STATUS = { mark_shipped: 'shipped', mark_delivered: 'delivered', cancel: 'cancelled' };
+// Orders changed side by side: each may wait on an email and an SMS.
+const ORDERS_AT_ONCE = 5;
+
 router.post(
   '/orders/bulk',
   body('ids').isArray({ min: 1, max: 200 }),
-  body('action').isIn(['mark_shipped', 'mark_delivered', 'cancel']),
+  body('action').isIn(Object.keys(BULK_ORDER_STATUS)),
+  body('tracking_number').optional({ values: 'null' }).isString(),
   asyncHandler(async (req, res) => {
     const errors = validationResult(req);
     if (!errors.isEmpty()) throw badRequest('Validation error', errors.array());
-    const { ids, action, tracking_number } = req.body;
-    const STATUS_MAP = { mark_shipped: 'shipped', mark_delivered: 'delivered', cancel: 'cancelled' };
-    const newStatus = STATUS_MAP[action];
+    const { action, tracking_number } = req.body;
+    const ids = [...new Set(req.body.ids)];
+    const status = BULK_ORDER_STATUS[action];
+    const trackingNumber = status === 'shipped' ? tracking_number : null;
+
+    // Each order is its own transaction, and its customer is told before the
+    // next few start: a run cut short leaves nobody uninformed, and running it
+    // again tells nobody twice.
+    const change = async (id) => {
+      const order = await tx(async (c) => {
+        const existing = await lockOrder(c, id);
+        if (!existing) throw notFound('Order not found');
+        if (existing.status === status && !trackingNumber) throw badRequest(`This order is already ${status}`);
+        if (status === 'cancelled' && ['delivered', 'refunded'].includes(existing.status)) {
+          throw badRequest(`Cannot cancel order with status '${existing.status}'`);
+        }
+        return setOrderStatus(c, existing, status, { trackingNumber });
+      });
+      await notifyOrderStatus(order);
+    };
     const succeeded = [], failed = [];
-    for (const id of ids) {
-      try {
-        const { rows: [order] } = await query('SELECT * FROM orders WHERE id = $1', [id]);
-        if (!order) { failed.push({ id, reason: 'Order not found' }); continue; }
-        if (action === 'cancel' && ['cancelled', 'delivered', 'refunded'].includes(order.status)) {
-          failed.push({ id, reason: `Cannot cancel order with status '${order.status}'` }); continue;
-        }
-        if (action === 'cancel' && order.payment_status === 'paid') {
-          failed.push({ id, reason: 'Cannot cancel a paid order — use Refund instead' }); continue;
-        }
-        await tx(async (c) => {
-          // Only touches tracking_number when a value is actually provided — never
-          // clears a previously-persisted one when bulk-shipping without one.
-          if (newStatus === 'shipped' && tracking_number) {
-            await c.query('UPDATE orders SET status = $1, updated_at = NOW(), tracking_number = $3 WHERE id = $2', [newStatus, id, tracking_number]);
-            order.tracking_number = tracking_number;
-          } else {
-            await c.query('UPDATE orders SET status = $1, updated_at = NOW() WHERE id = $2', [newStatus, id]);
-          }
-          await c.query(
-            'INSERT INTO order_status_history (order_id, status, note) VALUES ($1, $2, $3)',
-            [id, newStatus, tracking_number ?? null]
-          );
-          if (action === 'cancel' && order.payment_status === 'paid') {
-            await clawbackPointsForOrder(c, id);
-          }
-        });
-        const NOTIFY_ON = new Set(['shipped', 'delivered']);
-        if (NOTIFY_ON.has(newStatus)) {
-          const email = order.email || order.shipping_address?.email;
-          const phone = order.phone || order.shipping_address?.phone;
-          const tpl = newStatus === 'shipped' ? await shippedTemplateFor(order) : emailTemplates[newStatus]?.(order);
-          if (email && tpl) sendEmail({ to: email, ...tpl })
-            .catch((err) => logger.error('Bulk order status-change email failed', { orderId: id, status: newStatus, err: err.message }));
-          const smsTpl = smsTemplates[newStatus]?.(order);
-          if (phone && smsTpl) sendSMS(phone, smsTpl)
-            .catch((err) => logger.error('Bulk order status-change SMS failed', { orderId: id, status: newStatus, err: err.message }));
-        }
-        succeeded.push(id);
-      } catch (err) { failed.push({ id, reason: err.message }); }
+    for (let i = 0; i < ids.length; i += ORDERS_AT_ONCE) {
+      const group = ids.slice(i, i + ORDERS_AT_ONCE);
+      const outcomes = await Promise.allSettled(group.map(change));
+      outcomes.forEach(({ reason }, n) => {
+        if (reason) failed.push(bulkFailure(group[n], reason));
+        else succeeded.push(group[n]);
+      });
     }
     await logAdminAction(req.user.id, 'order.bulk', { action, count: ids.length, succeeded_count: succeeded.length, failed_count: failed.length }, req.ip);
     res.json({ succeeded, failed });
@@ -2311,7 +2239,7 @@ router.post(
     const errors = validationResult(req);
     if (!errors.isEmpty()) throw badRequest('Validation error', errors.array());
     const { ids, action, admin_note } = req.body;
-    const succeeded = [], failed = [];
+    const succeeded = [], failed = [], emails = [];
     for (const id of ids) {
       try {
         const { rows: [ret] } = await query('SELECT id, status, rma_number, user_id FROM returns WHERE id = $1', [id]);
@@ -2319,22 +2247,25 @@ router.post(
         if (ret.status !== 'requested') {
           failed.push({ id, reason: `Cannot ${action} return with status '${ret.status}'` }); continue;
         }
+        // The emails are written from the updated row: it has the reason for a
+        // rejection, and how an approved return will be settled.
         if (action === 'approve') {
-          await query(`UPDATE returns SET status = 'approved', approved_at = NOW() WHERE id = $1`, [id]);
+          const { rows: [updated] } = await query(`UPDATE returns SET status = 'approved', approved_at = NOW() WHERE id = $1 RETURNING *`, [id]);
           const { rows: [u] } = await query('SELECT email FROM users WHERE id = $1', [ret.user_id]);
-          const tpl = emailTemplates.returnApproved?.(ret);
-          if (u?.email && tpl) sendEmail({ to: u.email, ...tpl })
-            .catch((err) => logger.error('Bulk return-approved email failed', { returnId: id, rma: ret.rma_number, err: err.message }));
+          const tpl = emailTemplates.returnApproved?.(updated);
+          if (u?.email && tpl) emails.push(sendEmail({ to: u.email, ...tpl })
+            .catch((err) => logger.error('Bulk return-approved email failed', { returnId: id, rma: ret.rma_number, err: err.message })));
         } else {
-          await query(`UPDATE returns SET status = 'rejected', rejected_at = NOW(), admin_note = $1 WHERE id = $2`, [admin_note ?? null, id]);
+          const { rows: [updated] } = await query(`UPDATE returns SET status = 'rejected', admin_note = $1 WHERE id = $2 RETURNING *`, [admin_note ?? null, id]);
           const { rows: [u] } = await query('SELECT email FROM users WHERE id = $1', [ret.user_id]);
-          const tpl = emailTemplates.returnRejected?.(ret);
-          if (u?.email && tpl) sendEmail({ to: u.email, ...tpl })
-            .catch((err) => logger.error('Bulk return-rejected email failed', { returnId: id, rma: ret.rma_number, err: err.message }));
+          const tpl = emailTemplates.returnRejected?.(updated);
+          if (u?.email && tpl) emails.push(sendEmail({ to: u.email, ...tpl })
+            .catch((err) => logger.error('Bulk return-rejected email failed', { returnId: id, rma: ret.rma_number, err: err.message })));
         }
         succeeded.push(id);
-      } catch (err) { failed.push({ id, reason: err.message }); }
+      } catch (err) { failed.push(bulkFailure(id, err)); }
     }
+    await Promise.all(emails); // on serverless the function can stop as soon as it responds
     await logAdminAction(req.user.id, 'return.bulk', { action, count: ids.length, succeeded_count: succeeded.length, failed_count: failed.length }, req.ip);
     res.json({ succeeded, failed });
   })
@@ -2374,7 +2305,7 @@ router.post(
           await query('UPDATE products SET category = $1 WHERE id = $2', [normalizeCategory(category), id]);
         }
         succeeded.push(id);
-      } catch (err) { failed.push({ id, reason: err.message }); }
+      } catch (err) { failed.push(bulkFailure(id, err)); }
     }
     await logAdminAction(req.user.id, 'product.bulk', { action, count: ids.length, succeeded_count: succeeded.length, failed_count: failed.length }, req.ip);
     res.json({ succeeded, failed, warnings });
@@ -2398,7 +2329,7 @@ router.post(
         await query('UPDATE users SET is_blocked = $1 WHERE id = $2', [action === 'block', id]);
         await logAdminAction(req.user.id, 'user.block', { target: id, blocked: action === 'block' }, req.ip);
         succeeded.push(id);
-      } catch (err) { failed.push({ id, reason: err.message }); }
+      } catch (err) { failed.push(bulkFailure(id, err)); }
     }
     await logAdminAction(req.user.id, 'user.bulk', { action, count: ids.length, succeeded_count: succeeded.length, failed_count: failed.length }, req.ip);
     res.json({ succeeded, failed });
@@ -2415,12 +2346,12 @@ router.post(
     const succeeded = [], failed = [];
     for (const { variant_id, delta } of adjustments) {
       try {
-        if (!Number.isInteger(Number(delta))) throw new Error('delta must be an integer');
+        if (!Number.isInteger(Number(delta))) throw badRequest('delta must be an integer');
         const { rows: [v] } = await query('SELECT id, stock FROM product_variants WHERE id = $1', [variant_id]);
         if (!v) { failed.push({ id: variant_id, reason: 'Variant not found' }); continue; }
         await query('UPDATE product_variants SET stock = $1 WHERE id = $2', [Math.max(0, v.stock + Number(delta)), variant_id]);
         succeeded.push(variant_id);
-      } catch (err) { failed.push({ id: variant_id, reason: err.message }); }
+      } catch (err) { failed.push(bulkFailure(variant_id, err)); }
     }
     await logAdminAction(req.user.id, 'variant.bulk_restock', { count: adjustments.length, succeeded_count: succeeded.length, failed_count: failed.length }, req.ip);
     res.json({ succeeded, failed });
@@ -2445,7 +2376,7 @@ router.post(
           await query('UPDATE coupons SET is_active = $1 WHERE id = $2', [action === 'activate', id]);
         }
         succeeded.push(id);
-      } catch (err) { failed.push({ id, reason: err.message }); }
+      } catch (err) { failed.push(bulkFailure(id, err)); }
     }
     await logAdminAction(req.user.id, 'coupon.bulk', { action, count: ids.length, succeeded_count: succeeded.length, failed_count: failed.length }, req.ip);
     res.json({ succeeded, failed });
