@@ -4,7 +4,8 @@
 // the customer whose account it's in or, for a guest, the browser they ordered
 // in. An admin can look at any. Everyone else gets the answer they'd get for an
 // order that doesn't exist. Also here: guests coming back from Paystack,
-// sign-ins that lapse, and computers people share.
+// sign-ins that lapse, computers people share, and where an order's emails
+// lead.
 
 import { after, before, beforeEach, describe, mock, test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -350,6 +351,35 @@ test('an order number is the date and five characters from the secure random sou
   const numbers = Array.from({ length: 50 }, generateOrderNumber);
   for (const number of numbers) assert.match(number, /^UP-\d{8}-[0-9A-Z]{5}$/);
   assert.equal(new Set(numbers).size, 50);
+});
+
+describe("the link in an order's emails", { skip }, () => {
+  // Paid, being prepared, shipped, delivered: each email has the link twice,
+  // on its button and in its plain text.
+  async function links(order) {
+    await store.pay(order);
+    for (const status of ['processing', 'shipped', 'delivered']) {
+      assert.equal((await store.admin('PUT', `/orders/${order.id}/status`, { status })).status, 200);
+    }
+    const found = store.mail.to(order.email).map(({ subject, body }) => ({
+      subject, urls: body.match(/https?:[^\s"<>]*\/(?:account\/orders|track)[^\s"<>]*/g) ?? [],
+    }));
+    assert.equal(found.length, 4);
+    for (const { subject, urls } of found) assert.equal(urls.length, 2, subject);
+    return [...new Set(found.flatMap((mail) => mail.urls))];
+  }
+
+  test("opens it in its customer's account", async () => {
+    const { order } = await ORDERS["a customer's order"]({ payment_method: 'paystack' });
+    assert.deepEqual(await links(order), [`${process.env.FRONTEND_URL}/account/orders/${order.id}`]);
+  });
+
+  test('takes a guest, who has no account, to tracking with its number filled in', async () => {
+    const { order } = await ORDERS["a guest's order"]({ payment_method: 'paystack' });
+    // Its number and nothing else: an address or phone number in a link ends
+    // up in browser histories and logs.
+    assert.deepEqual(await links(order), [`${process.env.FRONTEND_URL}/track?order=${order.order_number}`]);
+  });
 });
 
 describe('order tracking', { skip }, () => {
