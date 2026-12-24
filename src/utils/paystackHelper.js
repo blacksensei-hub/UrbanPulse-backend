@@ -42,11 +42,13 @@ export async function initializeTransaction({
 
 /**
  * Verify a transaction by reference (fallback when webhook hasn't fired yet).
+ * With `timeoutMs`, gives up on Paystack after that long.
  * Docs: https://paystack.com/docs/api/transaction/#verify
  */
-export async function verifyTransaction(reference) {
+export async function verifyTransaction(reference, { timeoutMs } = {}) {
   const res = await fetch(`${PAYSTACK_API}/transaction/verify/${encodeURIComponent(reference)}`, {
     headers: { Authorization: `Bearer ${secret()}` },
+    signal: timeoutMs ? AbortSignal.timeout(timeoutMs) : undefined,
   });
   const data = await res.json();
   if (!res.ok || !data.status) {

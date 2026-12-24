@@ -5,7 +5,7 @@
 // The second finds the order already paid and does nothing.
 //
 // A payment can arrive after its order was cancelled: the expiry job
-// (utils/orderExpiry.js) releases orders left unpaid for 2 hours. Such an
+// (jobs/orderExpiry.js) releases orders left unpaid for 2 hours. Such an
 // order is reinstated if its stock and store credit are still there, and
 // otherwise the payment is refunded through Paystack.
 

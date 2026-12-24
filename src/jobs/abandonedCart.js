@@ -15,7 +15,7 @@ async function getActiveCoupon() {
     );
     return rows[0]?.code ?? null;
   } catch (err) {
-    logger.error({ err }, 'abandonedCartJob: getActiveCoupon query failed');
+    logger.error('abandonedCartJob: getActiveCoupon query failed', { err: err.message });
     return null;
   }
 }
@@ -65,20 +65,29 @@ export async function runAbandonedCartJob() {
         cartUrl: CART_URL,
       });
 
-      await sendEmail({ to: cart.email, ...template });
-
-      await query(
+      // Marked before the email goes, not after: two runs can overlap (Vercel
+      // may deliver the same one twice), and a cart gets one email.
+      const { rows: marked } = await query(
         `UPDATE carts SET reminder_sent_at = NOW(), reminder_count = reminder_count + 1
-         WHERE id = $1`,
+         WHERE id = $1 AND reminder_count < 1 RETURNING id`,
         [cart.id]
       );
+      if (!marked.length) continue;
+
+      try {
+        await sendEmail({ to: cart.email, ...template });
+      } catch (err) {
+        // Not sent after all, so the next run tries again.
+        await query('UPDATE carts SET reminder_sent_at = NULL, reminder_count = reminder_count - 1 WHERE id = $1', [cart.id]);
+        throw err;
+      }
 
       sent++;
     } catch (err) {
-      logger.error({ err, cartId: cart.id }, 'abandonedCartJob: failed to process cart');
+      logger.error('abandonedCartJob: failed to process cart', { cartId: cart.id, err: err.message });
     }
   }
 
-  logger.info({ sent, total: carts.length }, 'abandonedCartJob: complete');
+  logger.info('abandonedCartJob: complete', { sent, total: carts.length });
   return { processed: carts.length, emails_sent: sent };
 }

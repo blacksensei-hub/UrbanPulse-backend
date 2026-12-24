@@ -1,14 +1,16 @@
 // test/order-expiry.test.js
 //
 // Orders left unpaid for 2 hours, and payments that arrive after that, through
-// the real routes and a real (throwaway) database. The scheduled job is run
-// the way the workflow runs it, through POST /api/cron/expire-orders. Paystack
-// is a stand-in that knows each payment's state (abandoned, in progress,
-// paid), can be made unreachable, and records refunds.
+// the real routes and a real (throwaway) database. Overdue orders are released
+// by shoppers' own requests, and by the scheduled job: Vercel's timer calls it
+// with GET, a run by hand with POST. Paystack is a stand-in that knows each
+// payment's state (abandoned, in progress, paid), can be made unreachable, and
+// records refunds.
 
 import { after, before, beforeEach, describe, test } from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
+import { readFileSync } from 'node:fs';
 
 import { createTestDatabase, dropTestDatabase, skipReason } from './support/testdb.js';
 
@@ -33,7 +35,7 @@ Object.assign(process.env, {
 });
 
 // ── Paystack stand-in ────────────────────────────────────────────────
-const paystack = { tx: new Map(), refunds: [], down: false, refuseRefund: null };
+const paystack = { tx: new Map(), refunds: [], asked: 0, down: false, silent: false, refuseRefund: null };
 const realFetch = globalThis.fetch;
 globalThis.fetch = async (url, options = {}) => {
   const u = String(url);
@@ -43,7 +45,10 @@ globalThis.fetch = async (url, options = {}) => {
     return Response.json({ status: true, data: { authorization_url: `https://checkout.paystack.test/${body.reference}`, access_code: 'ac', reference: body.reference } });
   }
   if (u.startsWith('https://api.paystack.co/transaction/verify/')) {
+    paystack.asked += 1;
     if (paystack.down) return Response.json({ status: false, message: 'Service unavailable' }, { status: 503 });
+    // Never answers: only the caller giving up ends it.
+    if (paystack.silent) return new Promise((_resolve, reject) => { options.signal?.addEventListener('abort', () => reject(options.signal.reason)); });
     const data = paystack.tx.get(decodeURIComponent(u.split('/').pop()));
     return data
       ? Response.json({ status: true, data })
@@ -66,6 +71,7 @@ let base;
 let db;
 let signAccess;
 let invalidateSettings;
+let lookAgain;
 let adminToken;
 
 before(async () => {
@@ -77,6 +83,7 @@ before(async () => {
   ({ pool: db } = await import('../src/db/index.js'));
   ({ signAccess } = await import('../src/middleware/auth.js'));
   ({ invalidateSettings } = await import('../src/utils/settingsCache.js'));
+  ({ lookAgain } = await import('../src/middleware/releaseOverdue.js'));
   const { errorHandler } = await import('../src/middleware/errorHandler.js');
 
   // Mounted as in server.js: the webhook gets the raw body it signs.
@@ -84,6 +91,9 @@ before(async () => {
   app.use(cookieParser());
   app.use('/api/webhooks', express.raw({ type: 'application/json' }), (await import('../src/routes/webhooks.js')).default);
   app.use(express.json());
+  app.use('/api/products', (await import('../src/routes/products.js')).default);
+  app.use('/api/cart', (await import('../src/routes/cart.js')).default);
+  app.use('/api/wishlist', (await import('../src/routes/wishlist.js')).default);
   app.use('/api/orders', (await import('../src/routes/orders.js')).default);
   app.use('/api/checkout', (await import('../src/routes/checkout.js')).default);
   app.use('/api/admin', (await import('../src/routes/admin.js')).default);
@@ -134,8 +144,8 @@ async function coupon() {
   return code;
 }
 
-// Places an order from a fresh cart; with `pay`, also opens the payment page.
-async function placeOrder({ variantId, qty = 2, user, body = {}, pay = true }) {
+// A shopper with the item already in their bag: the headers they shop with.
+async function shopperWith({ variantId, qty = 2, user }) {
   seq += 1;
   const session = `expiry-session-${seq}-${process.pid}`;
   const { rows: [c] } = await db.query('INSERT INTO carts (session_id, user_id) VALUES ($1, $2) RETURNING id', [user ? null : session, user?.id ?? null]);
@@ -143,12 +153,20 @@ async function placeOrder({ variantId, qty = 2, user, body = {}, pay = true }) {
   const headers = { 'content-type': 'application/json' };
   if (user) headers.authorization = `Bearer ${user.token}`;
   else headers['x-session-id'] = session;
-  const res = await fetch(`${base}/api/orders`, {
-    method: 'POST', headers,
-    body: JSON.stringify({ shipping_address: address, email: user?.email ?? 'guest@example.test', ...body }),
-  });
-  const order = await res.json();
-  assert.equal(res.status, 201, JSON.stringify(order));
+  return headers;
+}
+
+async function call(method, path, headers = {}, body = undefined) {
+  const res = await fetch(`${base}${path}`, { method, headers: { 'content-type': 'application/json', ...headers }, body: body && JSON.stringify(body) });
+  return { status: res.status, body: await res.json() };
+}
+const checkOut = (headers, body) => call('POST', '/api/orders', headers, { shipping_address: address, email: 'guest@example.test', ...body });
+
+// Places an order from a fresh cart; with `pay`, also opens the payment page.
+async function placeOrder({ variantId, qty = 2, user, body = {}, pay = true }) {
+  const headers = await shopperWith({ variantId, qty, user });
+  const { status, body: order } = await checkOut(headers, { ...(user ? { email: user.email } : {}), ...body });
+  assert.equal(status, 201, JSON.stringify(order));
   let reference = null;
   if (pay) {
     const start = await fetch(`${base}/api/checkout/session`, { method: 'POST', headers, body: JSON.stringify({ order_id: order.id }) });
@@ -157,7 +175,12 @@ async function placeOrder({ variantId, qty = 2, user, body = {}, pay = true }) {
   return { order, reference, headers };
 }
 
-const hoursAgo = (orderId, hours) => db.query(`UPDATE orders SET created_at = created_at - make_interval(hours => $1) WHERE id = $2`, [hours, orderId]);
+const backdate = (orderId, hours) => db.query(`UPDATE orders SET created_at = created_at - make_interval(hours => $1) WHERE id = $2`, [hours, orderId]);
+// As if the hours had passed: the API's last look for overdue orders is as old.
+async function hoursAgo(orderId, hours) {
+  await backdate(orderId, hours);
+  lookAgain();
+}
 
 async function runExpiry(auth = `Bearer ${CRON}`) {
   const res = await fetch(`${base}/api/cron/expire-orders`, { method: 'POST', headers: auth ? { authorization: auth } : {} });
@@ -179,6 +202,13 @@ async function paidOnPaystack(reference, orderId, total) {
 
 const orderRow = async (id) => (await db.query('SELECT * FROM orders WHERE id = $1', [id])).rows[0];
 const stockOf = async (id) => (await db.query('SELECT stock FROM product_variants WHERE id = $1', [id])).rows[0].stock;
+const slugOf = async (id) => (await db.query('SELECT p.slug FROM products p JOIN product_variants v ON v.product_id = p.id WHERE v.id = $1', [id])).rows[0].slug;
+// The stock a shopper is shown on the product page.
+async function stockShown(variantId) {
+  const { status, body } = await call('GET', `/api/products/${await slugOf(variantId)}`);
+  assert.equal(status, 200);
+  return body.variants[0].stock;
+}
 const creditOf = async (id) => money((await db.query('SELECT store_credit_ghs FROM users WHERE id = $1', [id])).rows[0].store_credit_ghs);
 const usedCount = async (code) => (await db.query('SELECT used_count FROM coupons WHERE code = $1', [code])).rows[0].used_count;
 const pointsOf = async (id) => (await db.query('SELECT loyalty_points FROM users WHERE id = $1', [id])).rows[0].loyalty_points;
@@ -191,8 +221,7 @@ beforeEach(async () => {
   if (skip) return;
   paystack.tx.clear();
   paystack.refunds.length = 0;
-  paystack.down = false;
-  paystack.refuseRefund = null;
+  Object.assign(paystack, { asked: 0, down: false, silent: false, refuseRefund: null });
   // Only this test's orders count: earlier tests' leftovers are closed off.
   await db.query(`UPDATE orders SET status = 'cancelled' WHERE status NOT IN ('cancelled', 'refunded') AND payment_status <> 'paid'`);
   await db.query('DELETE FROM site_settings');
@@ -200,6 +229,7 @@ beforeEach(async () => {
     await db.query('INSERT INTO site_settings (key, value) VALUES ($1, $2::jsonb)', [key, JSON.stringify(value)]);
   }
   invalidateSettings();
+  lookAgain();
 });
 
 // ── Releasing unpaid orders ──────────────────────────────────────────
@@ -267,6 +297,30 @@ describe('releasing orders left unpaid for 2 hours', { skip }, () => {
     assert.equal(await stockOf(variantId), 3);
   });
 
+  test('stops waiting for a payment Paystack still calls "ongoing" a day later, and keeps it if it lands after all', async () => {
+    const variantId = await product({ stock: 5 });
+    const { order, reference } = await placeOrder({ variantId });
+    paystack.tx.get(reference).status = 'ongoing';
+    await hoursAgo(order.id, 25);
+    assert.equal((await runExpiry()).body.expired, 1);
+    assert.equal(await stockOf(variantId), 5);
+
+    await paidOnPaystack(reference, order.id, order.total);
+    assert.equal((await orderRow(order.id)).payment_status, 'paid');
+    assert.equal(await stockOf(variantId), 3);
+  });
+
+  test('leaves alone an unpaid order the shop has moved on by hand', async () => {
+    const variantId = await product({ stock: 5 });
+    const { order } = await placeOrder({ variantId });
+    assert.equal((await call('PUT', `/api/admin/orders/${order.id}/status`, { authorization: `Bearer ${adminToken}` }, { status: 'processing' })).status, 200);
+    await hoursAgo(order.id, 3);
+
+    assert.equal((await runExpiry()).body.expired, 0);
+    assert.equal((await orderRow(order.id)).status, 'processing');
+    assert.equal(await stockOf(variantId), 3);
+  });
+
   test("releases nothing when Paystack can't be asked", async () => {
     const variantId = await product({ stock: 5 });
     const { order } = await placeOrder({ variantId });
@@ -293,6 +347,215 @@ describe('releasing orders left unpaid for 2 hours', { skip }, () => {
     const res = await fetch(`${base}/api/checkout/session`, { method: 'POST', headers, body: JSON.stringify({ order_id: order.id }) });
     assert.equal(res.status, 400);
     assert.match(JSON.stringify(await res.json()), /expired/);
+  });
+});
+
+// ── Releasing them as people shop ────────────────────────────────────
+describe('an order left unpaid for 2 hours, once someone shops', { skip }, () => {
+  // 3 hours old, unpaid, and holding all there is of an item.
+  async function overdueOrder({ stock = 2 } = {}) {
+    const variantId = await product({ stock });
+    const placed = await placeOrder({ variantId, qty: stock });
+    assert.equal(await stockOf(variantId), 0);
+    await hoursAgo(placed.order.id, 3);
+    return { ...placed, variantId };
+  }
+
+  test('frees its stock for the next shopper, who sees it, puts it in the bag and buys it', async () => {
+    const { order, variantId } = await overdueOrder();
+    assert.equal(await stockShown(variantId), 2);
+    assert.equal((await orderRow(order.id)).status, 'cancelled');
+
+    const next = { 'x-session-id': `next-shopper-${process.pid}` };
+    assert.equal((await call('POST', '/api/cart/items', next, { variant_id: variantId, quantity: 2 })).status, 200);
+    assert.equal((await checkOut(next)).status, 201);
+    assert.equal(await stockOf(variantId), 0);
+  });
+
+  // Whichever of these a shopper reaches first has the stock back already.
+  const reachedFirst = {
+    'the shop page, showing only what is in stock': async (variantId) => {
+      const slug = await slugOf(variantId);
+      const { body } = await call('GET', '/api/products?inStock=true&limit=48');
+      return body.items.some((p) => p.slug === slug);
+    },
+    'putting it in the bag': async (variantId) =>
+      (await call('POST', '/api/cart/items', { 'x-session-id': `bag-first-${process.pid}` }, { variant_id: variantId, quantity: 2 })).status === 200,
+    'the bag, with the item left in it from before': async (variantId) =>
+      (await call('GET', '/api/cart', await shopperWith({ variantId }))).body.items[0].stock === 2,
+    'checkout, with the item left in the bag from before': async (variantId) =>
+      (await checkOut(await shopperWith({ variantId }))).status === 201,
+    'the wishlist': async (variantId) => {
+      const user = await customer();
+      await db.query('INSERT INTO wishlists (user_id, product_id) SELECT $1, product_id FROM product_variants WHERE id = $2', [user.id, variantId]);
+      const { body } = await call('GET', '/api/wishlist', { authorization: `Bearer ${user.token}` });
+      return body[0].variants[0].stock === 2;
+    },
+  };
+  for (const [place, stockIsBack] of Object.entries(reachedFirst)) {
+    test(`is released by ${place}`, async () => {
+      const { order, variantId } = await overdueOrder();
+      assert.ok(await stockIsBack(variantId));
+      assert.equal((await orderRow(order.id)).status, 'cancelled');
+    });
+  }
+
+  test('is confirmed, not released, when Paystack says it was paid', async () => {
+    const { order, reference, variantId } = await overdueOrder();
+    paystack.tx.get(reference).status = 'success';
+    assert.equal(await stockShown(variantId), 0);
+    const row = await orderRow(order.id);
+    assert.deepEqual([row.payment_status, row.status], ['paid', 'processing']);
+  });
+
+  test('two shoppers racing for its last item: one gets it, the other is told it has sold out', async () => {
+    const { variantId } = await overdueOrder({ stock: 1 });
+    const [ama, kofi] = [await shopperWith({ variantId, qty: 1 }), await shopperWith({ variantId, qty: 1 })];
+    const answers = await Promise.all([checkOut(ama), checkOut(kofi)]);
+    assert.deepEqual(answers.map((a) => a.status).sort(), [201, 400]);
+    assert.match(answers.find((a) => a.status === 400).body.error, /Out of stock/);
+    assert.equal(await stockOf(variantId), 0);
+    assert.equal(paystack.asked, 1, 'both waited for the same look');
+  });
+
+  test('is released once when a shopper and two runs of the job find it together', async () => {
+    const { order, variantId } = await overdueOrder();
+    const [shown] = await Promise.all([stockShown(variantId), runExpiry(), runExpiry()]);
+    assert.deepEqual([shown, await stockOf(variantId)], [2, 2]);
+    const { rows } = await db.query(`SELECT id FROM order_status_history WHERE order_id = $1 AND status = 'cancelled'`, [order.id]);
+    assert.equal(rows.length, 1);
+  });
+
+  for (const [how, trouble] of Object.entries({ 'answers with an error': { down: true }, 'never answers': { silent: true } })) {
+    test(`keeps its stock while Paystack ${how}, and shopping carries on`, async () => {
+      const { order, variantId } = await overdueOrder();
+      const other = await product({ stock: 3 });
+      Object.assign(paystack, trouble);
+      const start = Date.now();
+      assert.equal(await stockShown(variantId), 0);
+      assert.ok(Date.now() - start < 6000, 'the page waits a few seconds at most');
+      assert.equal((await orderRow(order.id)).status, 'pending');
+      assert.equal((await checkOut(await shopperWith({ variantId: other }), { payment_method: 'cod' })).status, 201);
+      assert.equal(paystack.asked, 1, 'and Paystack is not asked again straight away');
+
+      Object.assign(paystack, { down: false, silent: false });
+      lookAgain();
+      assert.equal(await stockShown(variantId), 2, 'released once Paystack answers');
+    });
+  }
+
+  test('costs one query every 2 minutes when nothing is overdue, and no call to Paystack', async (t) => {
+    const variantId = await product();
+    await placeOrder({ variantId }); // unpaid, with time left
+    const looks = [];
+    const realQuery = db.query;
+    t.mock.method(db, 'query', function query(text, ...rest) {
+      if (/FROM orders/.test(text)) looks.push(text);
+      return realQuery.call(this, text, ...rest);
+    });
+    lookAgain();
+    for (let i = 0; i < 5; i += 1) await stockShown(variantId);
+    assert.equal(looks.length, 1);
+    assert.equal(paystack.asked, 0);
+  });
+
+  test('is found by the next look, 2 minutes after the last one', async (t) => {
+    const variantId = await product({ stock: 2 });
+    const { order } = await placeOrder({ variantId });
+    lookAgain();
+    await stockShown(variantId); // looks while the order still has time left
+    await backdate(order.id, 3);
+    assert.equal(await stockShown(variantId), 0);
+    t.mock.timers.enable({ apis: ['Date'], now: Date.now() + 2 * 60_000 });
+    assert.equal(await stockShown(variantId), 2);
+  });
+
+  test('is one of many after a busy drop: they clear 5 at a time, request by request', async () => {
+    const variantId = await product({ stock: 7 });
+    for (let i = 0; i < 7; i += 1) await backdate((await placeOrder({ variantId, qty: 1 })).order.id, 3);
+    lookAgain();
+    assert.equal(await stockShown(variantId), 5);
+    assert.equal(await stockShown(variantId), 7);
+  });
+
+  // Two overdue orders for the same two items, listed in opposite order.
+  async function crossedOrders() {
+    const [a, b] = [await product({ stock: 2 }), await product({ stock: 2 })];
+    const orders = [];
+    for (const [first, second] of [[a, b], [b, a]]) {
+      const { order } = await placeOrder({ variantId: first, qty: 1 });
+      await db.query("INSERT INTO order_items (order_id, variant_id, product_name, unit_price, quantity) VALUES ($1, $2, 'Second item', 200, 1)", [order.id, second]);
+      await db.query('UPDATE product_variants SET stock = stock - 1 WHERE id = $1', [second]);
+      orders.push(order);
+    }
+    for (const order of orders) await hoursAgo(order.id, 3);
+    return { a, b, orders };
+  }
+
+  test('is not kept waiting by orders Paystack still calls "ongoing", older or newer', async () => {
+    const [oldest, newest] = [await product({ stock: 2 }), await product({ stock: 2 })];
+    const inOrder = [oldest, ...await Promise.all(Array.from({ length: 6 }, () => product())), newest];
+    for (const [i, variantId] of inOrder.entries()) {
+      const { order, reference } = await placeOrder({ variantId });
+      if (variantId !== oldest && variantId !== newest) paystack.tx.get(reference).status = 'ongoing';
+      await backdate(order.id, 20 - i);
+    }
+    // A look takes 5 of the 8 at random, so it can need a few; 40 is far more than enough.
+    let shown = [];
+    for (let look = 0; look < 40 && shown.join() !== '2,2'; look += 1) {
+      lookAgain();
+      shown = [await stockShown(oldest), await stockShown(newest)];
+    }
+    assert.deepEqual(shown, [2, 2]);
+  });
+
+  // Runs `during` with something added to every update of a table.
+  async function onEveryUpdate(table, sql, during) {
+    await db.query(`CREATE FUNCTION on_update() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN ${sql} RETURN NEW; END $$`);
+    await db.query(`CREATE TRIGGER on_update BEFORE UPDATE ON ${table} FOR EACH ROW EXECUTE FUNCTION on_update()`);
+    try {
+      await during();
+    } finally {
+      await db.query('DROP FUNCTION on_update CASCADE');
+    }
+  }
+
+  test('does not get in the way of another released beside it, with the same items in another order', async () => {
+    const { a, b } = await crossedOrders();
+    // Slow enough that both are giving their stock back at once.
+    await onEveryUpdate('product_variants', 'PERFORM pg_sleep(0.1);', async () => {
+      assert.equal(await stockShown(a), 2);
+      assert.equal(await stockOf(b), 2);
+    });
+  });
+
+  test('gives way to a checkout that is holding one of its items', async () => {
+    const { a, b, orders } = await crossedOrders();
+    const checkout = await db.connect();
+    try {
+      await checkout.query('BEGIN');
+      await checkout.query('UPDATE product_variants SET stock = stock WHERE id = $1', [b]);
+      const start = Date.now();
+      assert.equal(await stockShown(a), 0);
+      assert.ok(Date.now() - start < 6000, "the page doesn't wait for the checkout");
+      await checkout.query('UPDATE product_variants SET stock = stock WHERE id = $1', [a]); // and nothing is left holding a
+    } finally {
+      await checkout.query('ROLLBACK');
+      checkout.release();
+    }
+    assert.equal((await orderRow(orders[0].id)).status, 'pending');
+    lookAgain();
+    assert.equal(await stockShown(a), 2);
+  });
+
+  test("doesn't hold up the others, or shopping, when it can't be released", async () => {
+    const broken = await overdueOrder();
+    await onEveryUpdate('orders', `IF OLD.id = ${broken.order.id} THEN RAISE EXCEPTION 'broken on purpose'; END IF;`, async () => {
+      const fine = await overdueOrder();
+      assert.equal(await stockShown(fine.variantId), 2);
+      assert.equal(await stockShown(broken.variantId), 0);
+      assert.equal((await runExpiry()).status, 500, 'and the scheduled run still shows as failed');
+    });
   });
 });
 
@@ -506,6 +769,26 @@ describe('the scheduled-job endpoints', { skip }, () => {
     } finally {
       process.env.CRON_SECRET = CRON;
     }
+  });
+
+  test("answer Vercel's timer, which calls with GET, and refuse it without the right secret", async () => {
+    const variantId = await product({ stock: 5 });
+    const { order } = await placeOrder({ variantId });
+    await hoursAgo(order.id, 3);
+    const { crons } = JSON.parse(readFileSync(new URL('../vercel.json', import.meta.url), 'utf8'));
+    assert.deepEqual(crons.map((c) => c.path).sort(), ['/api/cron/abandoned-cart', '/api/cron/expire-orders', '/api/cron/loyalty-expire']);
+
+    for (const { path } of crons) {
+      assert.equal((await call('GET', path)).status, 401, path);
+      assert.equal((await call('GET', path, { authorization: 'Bearer not-it' })).status, 401, path);
+    }
+    assert.equal(await stockOf(variantId), 3, 'a refused call runs nothing');
+
+    for (const { path, schedule } of crons) {
+      assert.equal((await call('GET', path, { authorization: `Bearer ${CRON}` })).status, 200, path);
+      assert.match(schedule, /^\d+ \d+ \* \* \*$/, "Vercel's free plan refuses to deploy a job that runs more than once a day");
+    }
+    assert.equal(await stockOf(variantId), 5);
   });
 
   test('abandoned-cart emails and points expiry keep their on/off switches', async () => {

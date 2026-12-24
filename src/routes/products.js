@@ -2,12 +2,14 @@ import express from 'express';
 import { query } from '../db/index.js';
 import { asyncHandler, notFound, badRequest, forbidden } from '../utils/helpers.js';
 import { requireAuth, optionalAuth, rejectViewAsWrites } from '../middleware/auth.js';
+import { releaseOverdueOrders } from '../middleware/releaseOverdue.js';
 import { requireFeature } from '../utils/settingsCache.js';
 import { alertLimiter } from '../utils/rateLimiter.js';
 import { isMissingTable } from '../utils/stockAlerts.js';
 import { ghanaPhone } from '../utils/phone.js';
 
 const router = express.Router();
+router.use(releaseOverdueOrders);
 
 // GET /api/products  — list with filter/sort/paginate
 router.get('/', asyncHandler(async (req, res) => {

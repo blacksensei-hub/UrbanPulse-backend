@@ -3,6 +3,7 @@ import { body, validationResult } from 'express-validator';
 import { query, tx } from '../db/index.js';
 import { asyncHandler, badRequest, forbidden, notFound, generateOrderNumber } from '../utils/helpers.js';
 import { optionalAuth, requireAuth, viewAsMiddleware, rejectViewAsWrites } from '../middleware/auth.js';
+import { releaseOverdueOrders } from '../middleware/releaseOverdue.js';
 import { generateReceiptPDF } from '../utils/receipt.js';
 import { getSettings } from '../utils/settingsCache.js';
 import { redeemPoints } from '../utils/loyalty.js';
@@ -67,6 +68,7 @@ async function resolveCoupon(queryFn, coupon_code, { subtotal, shipping, userId,
 const featureDisabled = () => Object.assign(new Error('This feature is currently disabled'), { status: 503 });
 
 const router = express.Router();
+router.use(releaseOverdueOrders);
 
 // POST /api/orders/preview  — validate coupon without creating an order
 router.post('/preview', optionalAuth, asyncHandler(async (req, res) => {

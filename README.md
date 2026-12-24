@@ -22,7 +22,8 @@ The storefront lives in [UrbanPulse-frontend](https://github.com/blacksensei-hub
 - **Housekeeping:**
   - visit counts kept as daily totals, with no IP addresses or cookies
   - a sitemap
-  - scheduled jobs for abandoned carts and loyalty expiry, each switched on by its own setting
+  - orders left unpaid for 2 hours give their stock back, without waiting for a timer
+  - daily jobs for abandoned carts and loyalty expiry, each switched on by its own setting
 
 ## Stack
 
@@ -30,7 +31,7 @@ Node.js and Express on PostgreSQL (`pg`). The API also uses:
 - Paystack for payments, Cloudinary for images
 - Nodemailer for email, Arkesel for SMS
 - PDFKit for receipts, otplib for two-factor sign-in
-- node-cron for scheduled jobs
+- Vercel's Cron Jobs for daily jobs, or node-cron on a host where the API keeps running
 - Sentry for errors, Winston for logs
 
 ## Running it locally
@@ -61,7 +62,8 @@ Put these in `.env`. Only the first group is needed to start; the rest switch fe
 | `BACKEND_URL` | The API's public address, used in unsubscribe links |
 | `ADMIN_EMAIL` | Where return requests and refunds Paystack refused are sent. Defaults to `SMTP_FROM` |
 | `RETURN_ADDRESS` | The return address printed in return emails |
-| `ENABLE_CART_RECOVERY`, `ENABLE_LOYALTY_EXPIRY` | Set to `true` to run those scheduled jobs |
+| `ENABLE_CART_RECOVERY`, `ENABLE_LOYALTY_EXPIRY` | Set to `true` to run those daily jobs |
+| `CRON_SECRET` | Lets Vercel's timer, or a run by hand, start the daily jobs. A long random string; without it they refuse to run |
 | `SENTRY_DSN`, `LOG_LEVEL` | Error reporting, and log detail (default `info`). Passwords, codes, tokens and session cookies are blanked before a report leaves (`src/utils/sentryScrub.js`) |
 
 ### Database
@@ -91,6 +93,24 @@ SEED_WIPE=yes SEED_ADMIN_EMAIL=you@example.com SEED_ADMIN_PASSWORD='at least 12 
 ```
 
 `node scripts-seed-dev.mjs` adds three sample products (their slugs start with `dev-`) for trying the store locally.
+
+## Unpaid orders and daily jobs
+
+Placing an order takes its stock, store credit, points and coupon use straight away. If a Paystack order isn't paid within 2 hours, it's cancelled and all of that goes back:
+
+- **As people shop.** Before answering a request about products, the bag, orders or the wishlist, the API releases any overdue orders, looking at most every 2 minutes (`src/middleware/releaseOverdue.js`). An abandoned order can't keep an item sold out, whatever happens to the timer below.
+- **Paystack is asked first.** An order that was paid after all is confirmed instead, and one Paystack says is still being paid gets up to a day. If Paystack can't be reached, the order keeps its stock until it can.
+- **A payment that arrives late** brings the order back if its stock is still there. If not, it's refunded.
+
+Vercel also runs three jobs once a day (`vercel.json`). Times are in UTC, which is Ghana time, and on Vercel's free plan a job starts at any minute within its hour.
+
+| Job | When | What it does |
+|---|---|---|
+| `loyalty-expire` | 03:00 | Expires old loyalty points, if `ENABLE_LOYALTY_EXPIRY` is on |
+| `expire-orders` | 05:00 | Releases overdue orders on days when nobody visits |
+| `abandoned-cart` | 10:00 | Emails customers about bags left for 3 to 72 hours, once each, if `ENABLE_CART_RECOVERY` is on |
+
+To run one by hand on GitHub: Actions → run a scheduled job → Run workflow. It needs a repository secret named `CRON_SECRET`, with the same value as on Vercel.
 
 ## Finding payments that went astray
 
