@@ -31,12 +31,20 @@ const PASSWORD_LENGTH = 'Use at least 8 characters for your password.';
 const SIGN_IN_TIMED_OUT = 'Your sign-in timed out. Enter your email and password again.';
 const RESET_LINK_EXPIRED = 'This reset link has expired or was already used. Request a new one.';
 
-function parseUserAgent(ua = '') {
-  const browser = /Edg/.test(ua) ? 'Edge' : /Chrome/.test(ua) ? 'Chrome'
-    : /Firefox/.test(ua) ? 'Firefox' : /Safari/.test(ua) ? 'Safari' : 'Browser';
-  const os = /Windows/.test(ua) ? 'Windows' : /Macintosh/.test(ua) ? 'macOS'
-    : /Linux/.test(ua) ? 'Linux' : /Android/.test(ua) ? 'Android' : 'device';
-  return `${browser} on ${os}`;
+// The kind of device a request came from, as people would say it: "Chrome on
+// Android". The first match counts: browsers also name the ones they're built
+// on, and Android calls itself Linux as well.
+const BROWSERS = [
+  [/Edg/, 'Edge'], [/OPR|Opera/, 'Opera'], [/SamsungBrowser/, 'Samsung Internet'],
+  [/Firefox|FxiOS/, 'Firefox'], [/Chrome|CriOS/, 'Chrome'], [/Safari/, 'Safari'],
+];
+const SYSTEMS = [
+  [/Windows/, 'Windows'], [/Android/, 'Android'], [/iPhone/, 'iPhone'], [/iPad/, 'iPad'],
+  [/Macintosh/, 'macOS'], [/CrOS/, 'ChromeOS'], [/Linux/, 'Linux'],
+];
+const firstMatch = (list, ua, other) => list.find(([pattern]) => pattern.test(ua))?.[1] ?? other;
+function parseUserAgent(ua) {
+  return `${firstMatch(BROWSERS, ua, 'Browser')} on ${firstMatch(SYSTEMS, ua, 'device')}`;
 }
 
 function anonymizeIp(ip = '') {
@@ -88,17 +96,17 @@ async function createSession(userId, refreshToken, req) {
   );
 }
 
+// Whether nobody signed in to this account from this kind of device in the last
+// 90 days. The address and the browser's version don't count: mobile data and
+// updates change them, and the same phone would be new again and again.
 async function isNewDevice(userId, req) {
-  const ip = getIp(req);
-  const ua = req.headers['user-agent'] ?? '';
   const { rows } = await query(
-    `SELECT 1 FROM login_events
-     WHERE user_id = $1 AND success = true AND ip_address = $2 AND user_agent = $3
-       AND created_at > NOW() - INTERVAL '90 days'
-     LIMIT 1`,
-    [userId, ip, ua]
+    `SELECT DISTINCT user_agent FROM login_events
+     WHERE user_id = $1 AND success = true AND created_at > NOW() - INTERVAL '90 days'`,
+    [userId]
   );
-  return rows.length === 0;
+  const device = parseUserAgent(req.headers['user-agent']);
+  return !rows.some((r) => parseUserAgent(r.user_agent) === device);
 }
 
 function sendNewDeviceAlert(user, req) {

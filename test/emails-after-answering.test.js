@@ -130,7 +130,7 @@ const EMAILS = {
     };
   },
   'Google sign-in is added to an account': async () => {
-    const user = await member();
+    const user = await store.customer();
     return {
       send: () => signInWithGoogle({ sub: `google-${user.id}`, email: user.email }),
       to: [user.email], // once, though the device is new as well
@@ -246,6 +246,18 @@ describe('an email the mail server turns away is logged, and the answer is the s
 });
 
 // ── Which sign-ins get an email ──────────────────────────────────────
+test('the refund email says how much was sent back now, not the whole total', { skip }, async () => {
+  const { user, order } = await purchase();
+  const part = await store.admin('POST', `/orders/${order.id}/manual-refund`, { amount_ghs: 50, method: 'paystack', reason: 'A seam came loose' });
+  assert.equal(part.status, 200, JSON.stringify(part.body));
+  await store.admin('POST', `/orders/${order.id}/refund`);
+  await store.paused();
+  const [message] = store.mail.to(user.email).filter((m) => /^Refund processed/.test(m.subject));
+  const amounts = message.body.match(/GH₵ ?[\d,.]*\d/g).map((text) => Number(text.replace(/[^\d.]/g, '')));
+  assert.ok(amounts.length > 0);
+  assert.deepEqual([...new Set(amounts)], [Number(order.total) - 50]);
+});
+
 describe('the email about a new sign-in', { skip }, () => {
   // How many this customer has been sent by the time Vercel would pause.
   async function alerts({ email }) {
@@ -255,7 +267,7 @@ describe('the email about a new sign-in', { skip }, () => {
   // Every sign-in is on record once, with how it was made.
   const recorded = async ({ id }) => (await store.db.query('SELECT reason FROM login_events WHERE user_id = $1 AND success ORDER BY id', [id])).rows.map((r) => r.reason);
 
-  test('is for a device the account was not used on before', async () => {
+  test('is for a kind of device the account was not used on before', async () => {
     const { body } = await auth('/register', { email: 'ama@example.test', name: 'Ama Mensah', password: PASSWORD });
     const user = await withPassword(body.user);
     await signIn(user);
@@ -266,6 +278,44 @@ describe('the email about a new sign-in', { skip }, () => {
     assert.equal(await alerts(user), 1, 'not new any more');
     assert.deepEqual(await recorded(user), ['password_ok', 'password_ok', 'password_ok', 'password_ok']);
   });
+
+  test('is not for the same device with an updated browser, or on another address', async () => {
+    const user = await member();
+    await signIn(user);
+    assert.equal(await alerts(user), 1);
+    await store.db.query("UPDATE login_events SET ip_address = '192.0.2.44' WHERE user_id = $1", [user.id]);
+    await signIn(user, LAPTOP.replace('Chrome/140', 'Chrome/141'));
+    assert.equal(await alerts(user), 1);
+  });
+
+  test('is for a device that has not been used for 90 days', async () => {
+    const user = await member();
+    await signIn(user);
+    await store.db.query("UPDATE login_events SET created_at = NOW() - INTERVAL '91 days' WHERE user_id = $1", [user.id]);
+    await signIn(user);
+    assert.equal(await alerts(user), 2);
+  });
+
+  const ANDROID = 'Mozilla/5.0 (Linux; Android 14; SM-A155F) AppleWebKit/537.36 (KHTML, like Gecko)';
+  const IPHONE = 'Mozilla/5.0 (iPhone; CPU iPhone OS 26_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko)';
+  for (const [device, ua] of Object.entries({
+    'Chrome on Android': `${ANDROID} Chrome/140.0.0.0 Mobile Safari/537.36`,
+    'Samsung Internet on Android': `${ANDROID} SamsungBrowser/28.0 Chrome/130.0.0.0 Mobile Safari/537.36`,
+    'Opera on Android': 'Opera/9.80 (Android; Opera Mini/36.2.2254/119.132; U; en) Presto/2.12.423 Version/12.16',
+    'Safari on iPhone': `${IPHONE} Version/26.0 Mobile/15E148 Safari/604.1`,
+    'Chrome on iPhone': `${IPHONE} CriOS/140.0.0.0 Mobile/15E148 Safari/604.1`,
+    'Edge on Windows': `${LAPTOP} Edg/140.0.0.0`,
+    'Firefox on Linux': 'Mozilla/5.0 (X11; Linux x86_64; rv:140.0) Gecko/20100101 Firefox/140.0',
+    'Browser on device': 'something else',
+  })) {
+    test(`names the device: ${device}`, async () => {
+      const user = await member();
+      await signIn(user, ua);
+      await store.paused();
+      const [message] = store.mail.to(user.email);
+      assert.match(message.body, new RegExp(`^Device: ${device}$`, 'm'));
+    });
+  }
 
   test('waits for the code when two-step sign-in is on', async () => {
     const user = await member();

@@ -31,7 +31,8 @@ export function mailbox() {
     say('220 stand-in');
     readline.createInterface({ input: socket }).on('line', async (line) => {
       if (lines) {
-        if (line !== '.') return void lines.push(line);
+        // A dot at the start of a line arrives doubled.
+        if (line !== '.') return void lines.push(line.replace(/^\.\./, '.'));
         const message = { to, subject: lines.find((l) => l.startsWith('Subject: '))?.slice(9), body: decode(lines.join('\n')) };
         lines = null;
         mail.sentTo.push(to);

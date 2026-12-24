@@ -928,8 +928,9 @@ router.post('/orders/:id/refund', asyncHandler(async (req, res) => {
 
   const email = order.email || order.shipping_address?.email;
   if (email) {
-    const tpl = emailTemplates.refunded?.(updated);
-    if (tpl) emailInBackground({ to: email, ...tpl }, 'Refund email failed', { orderId: order.id });
+    // What went back now: less than the order's total after a part refund.
+    const message = emailTemplates.refunded({ ...updated, total: amount });
+    emailInBackground({ to: email, ...message }, 'Refund email failed', { orderId: order.id });
   }
 
   res.json(updated);
