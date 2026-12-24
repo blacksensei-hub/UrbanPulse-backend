@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import jwt from 'jsonwebtoken';
 import { query } from '../db/index.js';
 import { unauthorized, forbidden } from '../utils/helpers.js';
@@ -52,9 +53,12 @@ export function signAccess(user) {
     expiresIn: process.env.JWT_EXPIRES_IN || '15m',
   });
 }
+// No two are the same, not even from the same second: they tell an account's
+// devices apart.
 export function signRefresh(user) {
   return jwt.sign({ sub: user.id }, process.env.JWT_REFRESH_SECRET, {
     expiresIn: process.env.JWT_REFRESH_EXPIRES_IN || '7d',
+    jwtid: crypto.randomUUID(),
   });
 }
 

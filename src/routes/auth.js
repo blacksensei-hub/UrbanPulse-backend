@@ -5,7 +5,7 @@ import { body, validationResult } from 'express-validator';
 import jwt from 'jsonwebtoken';
 import { generateSecret, verifySync, generateURI } from 'otplib';
 import QRCode from 'qrcode';
-import { query, tx } from '../db/index.js';
+import { pool, query, tx } from '../db/index.js';
 import { asyncHandler, badRequest, unauthorized, HttpError } from '../utils/helpers.js';
 import { signAccess, signRefresh, requireAuth, COOKIE_OPTS, viewAsMiddleware, rejectViewAsWrites } from '../middleware/auth.js';
 import { authLimiter, dataExportLimiter } from '../utils/rateLimiter.js';
@@ -68,10 +68,10 @@ function generateRecoveryCodes(n = 10) {
   );
 }
 
-async function logLoginEvent(userId, req, success, reason) {
+async function logLoginEvent(userId, req, success, reason, db = pool) {
   const ip = getIp(req);
   const ua = req.headers['user-agent'] ?? '';
-  await query(
+  await db.query(
     `INSERT INTO login_events (user_id, ip_address, user_agent, success, reason)
      VALUES ($1, $2, $3, $4, $5)`,
     [userId ?? null, ip, ua, success, reason]
@@ -87,6 +87,110 @@ async function createSession(userId, refreshToken, req) {
      VALUES ($1, $2, $3, $4, NOW())`,
     [userId, hash, ua, ip]
   );
+}
+
+// Signs an account out everywhere except on the device with this refresh token,
+// and cancels its unused reset links. The other devices stop within 15 minutes,
+// when their access token runs out. Two-step codes that were used stay used.
+async function signOutOthers(userId, refreshToken) {
+  const keep = refreshToken ? crypto.createHash('sha256').update(refreshToken).digest('hex') : null;
+  await query(
+    `UPDATE user_sessions SET revoked_at = NOW()
+     WHERE user_id = $1 AND ($2::text IS NULL OR token_hash != $2) AND revoked_at IS NULL`,
+    [userId, keep]
+  );
+  await query(
+    `DELETE FROM refresh_tokens
+     WHERE user_id = $1 AND ($2::text IS NULL OR token_hash != $2) AND token_hash NOT LIKE 'code:%'`,
+    [userId, keep]
+  );
+}
+
+// What an account's owner proves themself with. The row stays locked until the
+// transaction ends, so tries are checked one at a time and the same code can't
+// pass twice.
+async function lockProof(c, userId) {
+  const { rows: [user] } = await c.query(
+    'SELECT id, password_hash, totp_secret, totp_recovery_codes FROM users WHERE id = $1 FOR UPDATE',
+    [userId]
+  );
+  return user;
+}
+
+// Runs `check`, and logs a wrong answer as `wrong`. An account gets five of
+// those in 15 minutes, wherever they come from. Only somebody past the first
+// step gets here, so nobody else can use them up.
+function limitTries(userId, req, wrong, check) {
+  return tx(async (c) => {
+    const user = await lockProof(c, userId);
+    const { rows: [{ tries }] } = await c.query(
+      `SELECT COUNT(*)::int AS tries FROM login_events
+       WHERE user_id = $1 AND reason = $2 AND created_at > NOW() - INTERVAL '15 minutes'`,
+      [userId, wrong]
+    );
+    if (tries >= 5) throw new HttpError(429, 'Too many attempts. Try again in 15 minutes.');
+
+    const right = await check(c, user);
+    if (!right) await logLoginEvent(userId, req, false, wrong, c);
+    return right;
+  });
+}
+
+// Whether `code` is from the authenticator app: the one it shows now, or the one
+// just before or after. That uses it up, and any earlier ones too. Which half
+// minute it was for is kept next to the reset links, as `code:<number>`.
+async function spendAppCode(c, user, code) {
+  const { rows: [last] } = await c.query(
+    "SELECT substr(token_hash, 6)::int AS step FROM refresh_tokens WHERE user_id = $1 AND token_hash LIKE 'code:%'",
+    [user.id]
+  );
+  let match;
+  try {
+    match = verifySync({ token: code, secret: user.totp_secret, epochTolerance: 30, afterTimeStep: last?.step });
+  } catch {
+    return false; // not six digits: a recovery code, for example
+  }
+  if (!match.valid) return false;
+
+  await c.query("DELETE FROM refresh_tokens WHERE user_id = $1 AND token_hash LIKE 'code:%'", [user.id]);
+  await c.query(
+    "INSERT INTO refresh_tokens (user_id, token_hash, expires_at) VALUES ($1, $2, NOW() + INTERVAL '2 minutes')",
+    [user.id, `code:${match.timeStep}`]
+  );
+  return true;
+}
+
+// Checks a code from the app or a recovery code, and uses it up. Answers with
+// the kind it was, for the sign-in log, or null if it's wrong.
+function spendCode(userId, code, req) {
+  return limitTries(userId, req, 'totp_bad', async (c, user) => {
+    if (await spendAppCode(c, user, code)) return 'totp_ok';
+    for (const hash of user.totp_recovery_codes ?? []) {
+      if (await bcrypt.compare(code, hash)) {
+        await c.query(
+          'UPDATE users SET totp_recovery_codes = totp_recovery_codes - $1::text WHERE id = $2',
+          [hash, userId]
+        );
+        return 'recovery_used';
+      }
+    }
+    return null;
+  });
+}
+
+// Being signed in isn't enough to change the password or two-step sign-in. It
+// takes the current password too, or a code if the account only uses Google. An
+// account with neither has nothing to ask for.
+async function requireProof(req, password) {
+  const { rows: [{ has_password }] } = await query('SELECT password_hash IS NOT NULL AS has_password FROM users WHERE id = $1', [req.user.id]);
+  if (has_password) {
+    if (!password) throw badRequest('Enter your current password.');
+    const right = await limitTries(req.user.id, req, 'current_password_bad', (_c, user) => bcrypt.compare(String(password), user.password_hash));
+    if (!right) throw badRequest('Incorrect password');
+  } else if (req.user.totp_enabled) {
+    if (!req.body.code) throw badRequest('Enter a code from your authenticator app, or a recovery code.');
+    if (!(await spendCode(req.user.id, String(req.body.code), req))) throw badRequest('Invalid code');
+  }
 }
 
 async function isNewDevice(userId, req) {
@@ -296,7 +400,7 @@ router.post('/login/verify-totp', authLimiter, asyncHandler(async (req, res) => 
   if (payload.type !== 'totp_challenge') throw unauthorized(SIGN_IN_TIMED_OUT);
 
   const { rows: [user] } = await query(
-    `SELECT id, email, name, role, totp_secret, totp_enabled, totp_recovery_codes,
+    `SELECT id, email, name, role, totp_secret, totp_enabled,
             referral_code, store_credit_ghs, loyalty_points, loyalty_tier, loyalty_lifetime_points, avatar_url, email_verified,
             google_id IS NOT NULL AS has_google,
             password_hash IS NOT NULL AS has_password
@@ -305,40 +409,8 @@ router.post('/login/verify-totp', authLimiter, asyncHandler(async (req, res) => 
   );
   if (!user || !user.totp_enabled || !user.totp_secret) throw unauthorized(SIGN_IN_TIMED_OUT);
 
-  let reason = null;
-
-  // otplib's verifySync throws (rather than returning invalid) for a token
-  // that isn't 6 digits — which every recovery code always is, by design.
-  // Without this guard, any recovery-code attempt 500s here and never
-  // reaches the bcrypt comparison below.
-  let totpValid = false;
-  try {
-    totpValid = verifySync({ token: code, secret: user.totp_secret, window: 1 })?.valid ?? false;
-  } catch {
-    totpValid = false;
-  }
-
-  if (totpValid) {
-    reason = 'totp_ok';
-  } else {
-    // Try recovery codes (bcrypt compare against each stored hash)
-    const codes = user.totp_recovery_codes ?? [];
-    let matchedIdx = -1;
-    for (let i = 0; i < codes.length; i++) {
-      if (await bcrypt.compare(code, codes[i])) { matchedIdx = i; break; }
-    }
-    if (matchedIdx === -1) {
-      await logLoginEvent(user.id, req, false, 'totp_bad');
-      throw unauthorized('Invalid code');
-    }
-    // Consume the used recovery code
-    const remaining = codes.filter((_, i) => i !== matchedIdx);
-    await query(
-      'UPDATE users SET totp_recovery_codes = $1 WHERE id = $2',
-      [JSON.stringify(remaining), user.id]
-    );
-    reason = 'recovery_used';
-  }
+  const reason = await spendCode(user.id, String(code), req);
+  if (!reason) throw unauthorized('Invalid code');
 
   await logLoginEvent(user.id, req, true, reason);
   await finishLogin(user, req, res);
@@ -540,12 +612,14 @@ router.post(
   body('password', PASSWORD_LENGTH).isLength({ min: 8 }),
   asyncHandler(async (req, res) => {
     validate(req);
-    const { password } = req.body;
+    const { password, current_password } = req.body;
     const ip = getIp(req);
+    await requireProof(req, current_password);
     const hash = await bcrypt.hash(password, 12);
     await query('UPDATE users SET password_hash = $1 WHERE id = $2', [hash, req.user.id]);
+    await signOutOthers(req.user.id, req.cookies?.refreshToken);
     await logAdminAction(req.user.id, 'user.password_set', {}, ip);
-    res.json({ message: 'Password set' });
+    res.json({ message: 'Password saved. Any other devices are signed out.' });
   })
 );
 
@@ -697,13 +771,13 @@ router.post(
     const { token, password } = req.body;
     const hash = `reset:${crypto.createHash('sha256').update(token).digest('hex')}`;
     const { rows } = await query(
-      'SELECT id, user_id FROM refresh_tokens WHERE token_hash = $1 AND expires_at > NOW()',
+      'SELECT user_id FROM refresh_tokens WHERE token_hash = $1 AND expires_at > NOW()',
       [hash]
     );
     if (!rows[0]) throw new HttpError(400, RESET_LINK_EXPIRED);
     const newHash = await bcrypt.hash(password, 12);
     await query('UPDATE users SET password_hash = $1 WHERE id = $2', [newHash, rows[0].user_id]);
-    await query('DELETE FROM refresh_tokens WHERE id = $1', [rows[0].id]);
+    await signOutOthers(rows[0].user_id);
     await logAdminAction(rows[0].user_id, 'user.password_set_via_reset', {}, null);
     res.json({ ok: true });
   })
@@ -713,6 +787,7 @@ router.post(
 
 // POST /api/auth/totp/setup — generate secret + recovery codes; does NOT enable 2FA yet
 router.post('/totp/setup', requireAuth, asyncHandler(async (req, res) => {
+  await requireProof(req, req.body.password);
   const secret = generateSecret();
   const otpauthUrl = generateURI({ label: req.user.email, issuer: 'UrbanPulse', secret, type: 'totp' });
   const qr_data_url = await QRCode.toDataURL(otpauthUrl);
@@ -720,11 +795,13 @@ router.post('/totp/setup', requireAuth, asyncHandler(async (req, res) => {
   const plainCodes = generateRecoveryCodes(10);
   const hashedCodes = await Promise.all(plainCodes.map((c) => bcrypt.hash(c, 10)));
 
-  // Store secret + hashed codes immediately; totp_enabled remains false until /enable
-  await query(
-    'UPDATE users SET totp_secret = $1, totp_recovery_codes = $2 WHERE id = $3',
+  // Store secret + hashed codes immediately; totp_enabled remains false until /enable.
+  // Not while it's on: that would replace the authenticator in use.
+  const { rowCount } = await query(
+    'UPDATE users SET totp_secret = $1, totp_recovery_codes = $2 WHERE id = $3 AND totp_enabled IS NOT TRUE',
     [secret, JSON.stringify(hashedCodes), req.user.id]
   );
+  if (!rowCount) throw badRequest('Two-factor authentication is already on. Disable it first to set it up again.');
 
   // Return plaintext codes ONCE — they are never retrievable again after this response
   res.json({ qr_data_url, recovery_codes: plainCodes });
@@ -735,25 +812,18 @@ router.post('/totp/enable', requireAuth, asyncHandler(async (req, res) => {
   const { code } = req.body;
   if (!code) throw badRequest('code is required');
 
-  const { rows: [u] } = await query(
-    'SELECT totp_secret FROM users WHERE id = $1', [req.user.id]
-  );
-  if (!u?.totp_secret) throw badRequest('Start two-factor setup again.');
-  if (!verifySync({ token: code, secret: u.totp_secret, window: 1 })?.valid)
-    throw badRequest('Invalid verification code');
-
-  await query('UPDATE users SET totp_enabled = true WHERE id = $1', [req.user.id]);
+  await tx(async (c) => {
+    const user = await lockProof(c, req.user.id);
+    if (!user.totp_secret) throw badRequest('Start two-factor setup again.');
+    if (!(await spendAppCode(c, user, String(code)))) throw badRequest('Invalid verification code');
+    await c.query('UPDATE users SET totp_enabled = true WHERE id = $1', [user.id]);
+  });
   res.json({ ok: true });
 }));
 
-// POST /api/auth/totp/disable — verify password and wipe TOTP data
+// POST /api/auth/totp/disable — ask for proof and wipe TOTP data
 router.post('/totp/disable', requireAuth, asyncHandler(async (req, res) => {
-  const { password } = req.body;
-  if (!password) throw badRequest('password is required');
-
-  const { rows: [u] } = await query('SELECT password_hash FROM users WHERE id = $1', [req.user.id]);
-  if (!(await bcrypt.compare(password, u.password_hash))) throw badRequest('Incorrect password');
-
+  await requireProof(req, req.body.password);
   await query(
     'UPDATE users SET totp_secret = NULL, totp_enabled = false, totp_recovery_codes = NULL WHERE id = $1',
     [req.user.id]
@@ -804,19 +874,7 @@ router.delete('/sessions/:id', requireAuth, asyncHandler(async (req, res) => {
 
 // POST /api/auth/sessions/revoke-all-others
 router.post('/sessions/revoke-all-others', requireAuth, asyncHandler(async (req, res) => {
-  const currentHash = req.cookies?.refreshToken
-    ? crypto.createHash('sha256').update(req.cookies.refreshToken).digest('hex')
-    : null;
-
-  await query(
-    `UPDATE user_sessions SET revoked_at = NOW()
-     WHERE user_id = $1 AND ($2::text IS NULL OR token_hash != $2) AND revoked_at IS NULL`,
-    [req.user.id, currentHash]
-  );
-  await query(
-    'DELETE FROM refresh_tokens WHERE user_id = $1 AND ($2::text IS NULL OR token_hash != $2)',
-    [req.user.id, currentHash]
-  );
+  await signOutOthers(req.user.id, req.cookies?.refreshToken);
   res.json({ ok: true });
 }));
 
