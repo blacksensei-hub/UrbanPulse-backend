@@ -178,6 +178,12 @@ function spendCode(userId, code, req) {
   });
 }
 
+// Where the password is asked for again. Wrong ones count as tries.
+async function checkPassword(userId, password, req) {
+  const right = await limitTries(userId, req, 'current_password_bad', (_c, user) => bcrypt.compare(String(password), user.password_hash));
+  if (!right) throw badRequest('Incorrect password');
+}
+
 // Being signed in isn't enough to change how an account signs in, or to delete
 // it. That takes the current password too, or a code if the account only uses
 // Google. An account with neither has nothing to ask for.
@@ -185,8 +191,7 @@ async function requireProof(req, password) {
   const { rows: [{ has_password }] } = await query('SELECT password_hash IS NOT NULL AS has_password FROM users WHERE id = $1', [req.user.id]);
   if (has_password) {
     if (!password) throw badRequest('Enter your current password.');
-    const right = await limitTries(req.user.id, req, 'current_password_bad', (_c, user) => bcrypt.compare(String(password), user.password_hash));
-    if (!right) throw badRequest('Incorrect password');
+    await checkPassword(req.user.id, password, req);
   } else if (req.user.totp_enabled) {
     if (!req.body.code) throw badRequest('Enter a code from your authenticator app, or a recovery code.');
     if (!(await spendCode(req.user.id, String(req.body.code), req))) throw badRequest('Invalid code');
@@ -420,8 +425,15 @@ router.post('/login/verify-totp', authLimiter, asyncHandler(async (req, res) => 
 
 // ── POST /api/auth/google ─────────────────────────────────────────────────────
 
+// An address from Google the way sign-up stores it: in small letters, and for
+// Gmail without the dots, which Gmail ignores.
+function asSignUpStoresIt(email) {
+  const [name, domain] = email.toLowerCase().split('@');
+  return `${domain === 'gmail.com' ? name.replaceAll('.', '') : name}@${domain}`;
+}
+
 router.post('/google', authLimiter, asyncHandler(async (req, res) => {
-  const { id_token, referral_code: incomingCode } = req.body;
+  const { id_token, password, referral_code: incomingCode } = req.body;
   if (!id_token) throw badRequest('id_token is required');
 
   let gPayload;
@@ -453,20 +465,33 @@ router.post('/google', authLimiter, asyncHandler(async (req, res) => {
               referral_code, store_credit_ghs, loyalty_points, loyalty_tier, loyalty_lifetime_points, avatar_url, email_verified,
               google_id IS NOT NULL AS has_google,
               password_hash IS NOT NULL AS has_password
-       FROM users WHERE email = $1`,
-      [email]
+       FROM users WHERE email IN ($1, $2) ORDER BY email = $1 DESC LIMIT 1`,
+      [email, asSignUpStoresIt(email)]
     );
 
     if (byEmail) {
       // Sub mismatch — different Google account targeting this email
       if (byEmail.google_id && byEmail.google_id !== googleSub) {
         await logAdminAction(byEmail.id, 'security.google_sub_mismatch', { email, attempted_sub: googleSub }, ip);
-        return res.status(409).json({ message: 'Google account conflict — contact support' });
+        return res.status(409).json({ message: 'The account with this email is linked to another Google account. Use that one or your password, or reset your password.' });
       }
 
       if (byEmail.is_blocked) {
         await logLoginEvent(byEmail.id, req, false, 'blocked');
         return res.status(403).json({ message: 'Your account has been suspended' });
+      }
+
+      // Adding Google to an account takes its password, unless its address was
+      // confirmed before. This confirms it, so it's asked for once.
+      if (byEmail.has_password && !byEmail.email_verified) {
+        if (!password) {
+          return res.status(409).json({
+            requires_password: true,
+            email,
+            message: 'You already have an account with this email. Sign in with your password, then link Google on your account page.',
+          });
+        }
+        await checkPassword(byEmail.id, password, req);
       }
 
       // Auto-link: existing email/password user signs in with Google for the first time
@@ -776,11 +801,19 @@ router.post(
       [hash]
     );
     if (!rows[0]) throw new HttpError(400, RESET_LINK_EXPIRED);
+    const userId = rows[0].user_id;
     const newHash = await bcrypt.hash(password, 12);
-    await query('UPDATE users SET password_hash = $1 WHERE id = $2', [newHash, rows[0].user_id]);
-    await signOutOthers(rows[0].user_id);
-    await logAdminAction(rows[0].user_id, 'user.password_set_via_reset', {}, null);
-    res.json({ ok: true });
+    // The link came by email, so this confirms the address. A Google account
+    // that was linked before that is removed, and can be linked again.
+    const { rowCount: googleRemoved } = await query(
+      'UPDATE users SET google_id = NULL WHERE id = $1 AND google_id IS NOT NULL AND email_verified IS NOT TRUE',
+      [userId]
+    );
+    await query('UPDATE users SET password_hash = $1, email_verified = true WHERE id = $2', [newHash, userId]);
+    await signOutOthers(userId);
+    await logAdminAction(userId, 'user.password_set_via_reset', {}, null);
+    if (googleRemoved) await logAdminAction(userId, 'user.google_unlinked', { via: 'reset' }, null);
+    res.json({ ok: true, google_removed: googleRemoved > 0 });
   })
 );
 
