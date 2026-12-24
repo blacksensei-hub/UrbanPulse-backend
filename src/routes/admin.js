@@ -1,7 +1,7 @@
 import express from 'express';
 import slugify from 'slugify';
 import multer from 'multer';
-import { parse as parseCsv } from 'csv-parse/sync';
+import { parse as parseCsv, CsvError } from 'csv-parse/sync';
 import { body, validationResult } from 'express-validator';
 import { query, tx } from '../db/index.js';
 import jwt from 'jsonwebtoken';
@@ -340,29 +340,75 @@ router.delete('/variants/:id', asyncHandler(async (req, res) => {
 }));
 
 // CSV import
+// Every line of the file, with its number. A file that can't be read says why.
+function readImport(file) {
+  let lines;
+  try {
+    lines = parseCsv(file.buffer.toString('utf8'), {
+      columns: true, skip_empty_lines: true, trim: true,
+      on_record: (row, { lines: number }) => ({ row, number }),
+    });
+  } catch (err) {
+    if (!(err instanceof CsvError)) throw err;
+    throw badRequest(err.code === 'CSV_RECORD_INCONSISTENT_COLUMNS'
+      ? `Line ${err.lines} has more or fewer columns than the first line. A value with a comma in it needs quotes around it.`
+      : `Line ${err.lines} couldn't be read. Check the quotes on it, and that the file was saved as CSV.`);
+  }
+  if (lines.length && !('slug' in lines[0].row) && !('name' in lines[0].row)) {
+    throw badRequest('The first line has to name the columns, with commas between them, and one has to be "slug" or "name". The template has them all.');
+  }
+  return lines;
+}
+
+// The longest text each column can hold, and the numbers.
+const IMPORT_TEXT = { slug: 255, name: 255, category: 100, sku: 100, size: 20, color: 50 };
+const IMPORT_NUMBERS = {
+  price: { pattern: /^(\d+\.?\d*|\.\d+)$/, max: 99999999.99, like: '1200 or 1200.50' },
+  stock: { pattern: /^\d+$/, max: 2147483647, like: '12' },
+};
+// Refuses a line that can't be saved as it is, and says what's wrong with it.
+function checkImportLine({ row, number }) {
+  const shown = (value) => `"${value.length > 40 ? `${value.slice(0, 40)}…` : value}"`;
+  for (const [column, max] of Object.entries(IMPORT_TEXT)) {
+    if (row[column]?.length > max) {
+      throw badRequest(`Line ${number}: the ${column} ${shown(row[column])} is too long. It can have ${max} characters at most.`);
+    }
+  }
+  for (const [column, { pattern, max, like }] of Object.entries(IMPORT_NUMBERS)) {
+    const value = row[column];
+    if (value && !(pattern.test(value) && Number(value) <= max)) {
+      throw badRequest(`Line ${number}: ${shown(value)} can't be used as the ${column}. Write it like ${like}.`);
+    }
+  }
+}
+
 router.post('/products/import', upload.single('file'), asyncHandler(async (req, res) => {
   if (!req.file) throw badRequest('No file provided');
-
-  const records = parseCsv(req.file.buffer.toString('utf8'), {
-    columns: true, skip_empty_lines: true, trim: true,
-  });
 
   let created = 0, updated = 0;
   const skipped = [];
 
-  const bySlug = {};
-  for (const r of records) {
-    if (!r.slug && !r.name) {
-      skipped.push({ row: JSON.stringify(r), reason: 'Missing slug and name' });
+  const bySlug = new Map();
+  for (const line of readImport(req.file)) {
+    const { row } = line;
+    const slug = row.slug || slugify(row.name ?? '', { lower: true, strict: true });
+    if (!slug) {
+      skipped.push({
+        row: `Line ${line.number}`,
+        reason: row.name ? `A slug can't be made from the name "${row.name}". Add one.` : 'It has no slug and no name',
+      });
       continue;
     }
-    const key = r.slug || slugify(r.name, { lower: true, strict: true });
-    if (!bySlug[key]) bySlug[key] = { meta: r, variants: [] };
-    if (r.sku || r.size || r.color) bySlug[key].variants.push(r);
+    if (!bySlug.has(slug)) bySlug.set(slug, { meta: row, variants: [], lines: [] });
+    const product = bySlug.get(slug);
+    product.lines.push(line);
+    if (row.sku || row.size || row.color) product.variants.push(row);
   }
 
-  for (const [slug, { meta, variants }] of Object.entries(bySlug)) {
+  for (const [slug, { meta, variants, lines }] of bySlug) {
     try {
+      // All of the product's lines first, so none of it is saved if one can't be.
+      lines.forEach(checkImportLine);
       const { rows } = await query(
         `INSERT INTO products (slug, name, description, price, category, images, tags, is_active)
          VALUES ($1,$2,'',$3,$4,'{}','{}',true)
@@ -378,28 +424,23 @@ router.post('/products/import', upload.single('file'), asyncHandler(async (req, 
       rows[0].inserted ? created++ : updated++;
 
       for (const v of variants) {
-        if (v.sku) {
-          const ex = await query('SELECT id FROM product_variants WHERE sku = $1', [v.sku]);
-          if (ex.rows[0]) {
-            await query(
-              'UPDATE product_variants SET product_id=$1, size=$2, color=$3, stock=$4 WHERE id=$5',
-              [productId, v.size || null, v.color || null, parseInt(v.stock) || 0, ex.rows[0].id]
-            );
-          } else {
-            await query(
-              'INSERT INTO product_variants (product_id, sku, size, color, stock) VALUES ($1,$2,$3,$4,$5)',
-              [productId, v.sku, v.size || null, v.color || null, parseInt(v.stock) || 0]
-            );
-          }
-        } else {
-          await query(
-            'INSERT INTO product_variants (product_id, size, color, stock) VALUES ($1,$2,$3,$4)',
-            [productId, v.size || null, v.color || null, parseInt(v.stock) || 0]
-          );
-        }
+        const values = [productId, v.sku || null, v.size || null, v.color || null, parseInt(v.stock) || 0];
+        // The one the line means: the one with its SKU, or else the product's own
+        // in that size and color. Without SKUs, importing an exported file would
+        // otherwise add every size again.
+        const { rows: [known] } = await query(
+          `SELECT id FROM product_variants
+            WHERE sku = $2 OR (product_id = $1 AND (sku IS NULL OR $2::text IS NULL)
+              AND size IS NOT DISTINCT FROM $3 AND color IS NOT DISTINCT FROM $4)
+            ORDER BY sku = $2 DESC NULLS LAST, id LIMIT 1`,
+          values.slice(0, 4)
+        );
+        await (known
+          ? query('UPDATE product_variants SET product_id = $1, sku = COALESCE($2, sku), size = $3, color = $4, stock = $5 WHERE id = $6', [...values, known.id])
+          : query('INSERT INTO product_variants (product_id, sku, size, color, stock) VALUES ($1,$2,$3,$4,$5)', values));
       }
     } catch (err) {
-      skipped.push({ slug, reason: err.message });
+      skipped.push({ slug, reason: bulkFailure(slug, err).reason });
     }
   }
 
@@ -418,7 +459,7 @@ router.get('/products/export', asyncHandler(async (_req, res) => {
   const headers = ['id','slug','name','price','category','sku','size','color','stock'];
   const csv = [headers.join(',')];
   for (const r of rows) {
-    csv.push(headers.map(h => JSON.stringify(r[h] ?? '')).join(','));
+    csv.push(headers.map(h => `"${String(r[h] ?? '').replaceAll('"', '""')}"`).join(','));
   }
   res.setHeader('Content-Type', 'text/csv');
   res.setHeader('Content-Disposition', 'attachment; filename="products.csv"');
