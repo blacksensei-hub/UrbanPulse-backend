@@ -13,6 +13,7 @@ import { resolveCoupon } from '../utils/coupons.js';
 import { addOrderItem } from '../utils/orderItems.js';
 import { openOrder, rememberOrder } from '../utils/orderAccess.js';
 import { lookupLimiter } from '../utils/rateLimiter.js';
+import { byStockOrder } from '../utils/stockOrder.js';
 
 const featureDisabled = () => Object.assign(new Error('This feature is currently disabled'), { status: 503 });
 
@@ -86,7 +87,7 @@ router.post(
       if (!items.rows.length) throw badRequest('Cart is empty');
 
       const subtotal = items.rows.reduce((s, it) => s + Number(it.price) * it.quantity, 0);
-      const cfg = await getSettings();
+      const cfg = await getSettings(c);
       // Delivery by region (utils/pricing.js); identical to the old flat
       // rule while region pricing is off.
       const shipping = shippingFor({ subtotal, method: shipping_method, region: shipping_address?.state, settings: cfg });
@@ -215,7 +216,7 @@ router.post(
         }
       }
 
-      for (const it of items.rows) await addOrderItem(c, orderId, it);
+      for (const it of items.rows.sort(byStockOrder)) await addOrderItem(c, orderId, it);
 
       if (payment_method === 'cod') {
         await c.query(

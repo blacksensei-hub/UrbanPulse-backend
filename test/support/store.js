@@ -2,8 +2,8 @@
 //
 // The store as an admin works on it, for a test file: the real routes on a
 // throwaway database, with stand-ins for what's outside it. Paystack makes
-// payment links (or refuses to), and the mail server and the SMS service keep
-// what they were asked to send.
+// payment links (or refuses to) and accepts refunds, and the mail server and
+// the SMS service keep what they were asked to send.
 
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
@@ -62,6 +62,7 @@ export async function openStore(name) {
       sms.sent.push({ to: recipients[0], message });
       return Response.json({ status: 'success' });
     }
+    if (u === 'https://api.paystack.co/refund') return Response.json({ status: true, data: { status: 'pending' } });
     if (new URL(u).hostname !== '127.0.0.1') throw new Error(`Unexpected outside call: ${u}`);
     return realFetch(url, options);
   };

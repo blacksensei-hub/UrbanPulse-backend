@@ -5,6 +5,7 @@
 
 import { badRequest } from './helpers.js';
 import { getSettings } from './settingsCache.js';
+import { byStockOrder } from './stockOrder.js';
 import { vatRatePercent } from './vat.js';
 
 const money = (v) => +Number(v).toFixed(2);
@@ -125,9 +126,7 @@ export async function changeOrderItems(client, order, changes) {
     - plan.filter((p) => p.action === 'remove').length;
   if (lineCount === 0) throw badRequest('That would leave the order with nothing in it — cancel it instead');
 
-  // In one fixed order, as releaseUnpaidOrder does, so orders changed side by
-  // side can't block each other.
-  plan.sort((a, b) => a.item.variant_id - b.item.variant_id);
+  plan.sort((a, b) => byStockOrder(a.item, b.item));
   for (const { action, item, from, to } of plan) {
     if (action === 'add') {
       await addOrderItem(client, order.id, { ...item, quantity: to });
@@ -156,7 +155,7 @@ export async function totalsForItems(client, order) {
   const was = { subtotal: Number(order.subtotal), shipping: Number(order.shipping_cost), tax: Number(order.tax), total: Number(order.total) };
   let { tax } = was;
   if (subtotal !== was.subtotal) {
-    const { tax_rate_percent: currentRate } = await getSettings();
+    const { tax_rate_percent: currentRate } = await getSettings(client);
     const rate = vatRatePercent(order, currentRate) ?? Number(currentRate ?? 12.5);
     tax = money(subtotal * rate / 100);
   }
