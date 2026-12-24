@@ -73,15 +73,10 @@ function codeFor({ secret }) {
   return generateSync({ secret });
 }
 
-// A second apart, because two sign-ins in the same second get the same tokens.
-function signIn(browser, { email }, password = PASSWORD) {
-  now += 1000;
-  return browser.call('POST', '/api/auth/login', { body: { email, password } });
-}
+const signIn = (browser, { email }, password = PASSWORD) => browser.call('POST', '/api/auth/login', { body: { email, password } });
 const enterCode = (browser, challenge_token, code) => browser.call('POST', '/api/auth/login/verify-totp', { body: { challenge_token, code } });
 
 async function signInWithGoogle(browser, { id, email }) {
-  now += 1000;
   const payload = { sub: `google-${id}`, email, email_verified: true, name: 'Name On Google' };
   const google = mock.method(OAuth2Client.prototype, 'verifyIdToken', async () => ({ getPayload: () => payload }));
   try {
@@ -288,7 +283,7 @@ describe('signing other devices out', { skip }, () => {
 
   test('a new password does it, except where it was changed', async () => {
     const owner = await account('new-password-devices');
-    const phone = store.browser();
+    const phone = store.browser(); // signed in at the same moment
     await signIn(phone, owner);
     assert.equal((await change(owner.browser, 'password/set', { password: NEW_PASSWORD, current_password: PASSWORD })).status, 200);
     assert.deepEqual(await renewed(owner.browser, phone), [200, 401]);
