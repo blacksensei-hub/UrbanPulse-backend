@@ -1,44 +1,54 @@
 import crypto from 'node:crypto';
 import jwt from 'jsonwebtoken';
 import { query } from '../db/index.js';
-import { unauthorized, forbidden } from '../utils/helpers.js';
+import { asyncHandler, unauthorized, forbidden } from '../utils/helpers.js';
+import { findSignIn } from '../utils/signIns.js';
 
 const verify = (token, secret) =>
   new Promise((resolve, reject) =>
     jwt.verify(token, secret, (err, payload) => (err ? reject(err) : resolve(payload)))
   );
 
+async function account(id) {
+  const { rows: [user] } = await query(
+    'SELECT id, email, name, role, is_blocked, referral_code, store_credit_ghs, totp_enabled FROM users WHERE id = $1',
+    [id]
+  );
+  return user && !user.is_blocked ? user : null;
+}
+
 // The account a request is signed in to, or null. JWT_SECRET signs other tokens
 // too, such as unsubscribe links and the step before a two-step code. Only a
 // finished sign-in's has a role, so only that one counts here.
 async function loadUser(req) {
   const token = req.cookies?.accessToken || req.headers.authorization?.replace(/^Bearer\s+/i, '');
-  if (!token) return null;
-  try {
-    const payload = await verify(token, process.env.JWT_SECRET);
-    if (!('role' in payload)) return null;
-    const { rows } = await query(
-      'SELECT id, email, name, role, is_blocked, referral_code, store_credit_ghs, totp_enabled FROM users WHERE id = $1',
-      [payload.sub]
-    );
-    if (!rows[0] || rows[0].is_blocked) return null;
-    return rows[0];
-  } catch {
-    return null;
-  }
+  const payload = token && await verify(token, process.env.JWT_SECRET).catch(() => null);
+  return payload && 'role' in payload ? account(payload.sub) : null;
 }
 
-export const requireAuth = async (req, _res, next) => {
+export const requireAuth = asyncHandler(async (req, _res, next) => {
   const user = await loadUser(req);
-  if (!user) return next(unauthorized('Please sign in'));
+  if (!user) throw unauthorized('Please sign in');
   req.user = user;
   next();
-};
+});
 
-export const optionalAuth = async (req, _res, next) => {
+// For pages that work with an account and without one. An access token lasts 15
+// minutes. The refresh token beside it lasts 7 days and still says who this is,
+// so they get a new access token along with the answer. Without that, a customer
+// who paused for a while would count as a guest: their bag would look empty, and
+// their order wouldn't be in their account.
+//
+// (requireAuth leaves this to the shop, which renews both on its 401.)
+export const optionalAuth = asyncHandler(async (req, res, next) => {
   req.user = await loadUser(req);
+  if (!req.user) {
+    const signIn = await findSignIn(req.cookies?.refreshToken);
+    req.user = signIn && await account(signIn.user_id);
+    if (req.user) res.cookie('accessToken', signAccess(req.user), ACCESS_COOKIE);
+  }
   next();
-};
+});
 
 export const requireAdmin = (req, _res, next) => {
   if (!req.user) return next(unauthorized());
@@ -73,6 +83,8 @@ export const COOKIE_OPTS = {
   secure: process.env.NODE_ENV === 'production',
   path: '/',
 };
+export const ACCESS_COOKIE = { ...COOKIE_OPTS, maxAge: 15 * 60 * 1000 };
+export const REFRESH_COOKIE = { ...COOKIE_OPTS, maxAge: 7 * 24 * 60 * 60 * 1000 };
 
 export const viewAsMiddleware = async (req, _res, next) => {
   const token = req.headers['x-view-as-token'];

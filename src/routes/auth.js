@@ -7,7 +7,7 @@ import { generateSecret, verifySync, generateURI } from 'otplib';
 import QRCode from 'qrcode';
 import { pool, query, tx } from '../db/index.js';
 import { asyncHandler, badRequest, unauthorized, HttpError } from '../utils/helpers.js';
-import { signAccess, signRefresh, requireAuth, COOKIE_OPTS, viewAsMiddleware, rejectViewAsWrites } from '../middleware/auth.js';
+import { signAccess, signRefresh, requireAuth, ACCESS_COOKIE, COOKIE_OPTS, REFRESH_COOKIE, viewAsMiddleware, rejectViewAsWrites } from '../middleware/auth.js';
 import { authLimiter, dataExportLimiter } from '../utils/rateLimiter.js';
 import { sendEmail, emailTemplates } from '../utils/email.js';
 import { generateReferralCode } from '../utils/referral.js';
@@ -15,6 +15,8 @@ import { accountOf, cutShort, possibleAccounts, storedAddress } from '../utils/e
 import { logAdminAction } from '../utils/adminLog.js';
 import { verifyGoogleIdToken } from '../utils/googleAuth.js';
 import { ORDERS_COOKIE } from '../utils/orderAccess.js';
+import { findSignIn, replaceToken } from '../utils/signIns.js';
+import { bringBag } from '../utils/bag.js';
 import { logger } from '../utils/logger.js';
 
 const router = express.Router();
@@ -283,14 +285,13 @@ async function finishLogin(user, req, res) {
     [user.id, refreshHash]
   );
   await createSession(user.id, refresh, req);
+  await bringBag(user.id, req.get('X-Session-Id'));
 
   if (await isNewDevice(user.id, req)) {
     await sendNewDeviceAlert(user, req);
   }
 
-  res
-    .cookie('accessToken', access, { ...COOKIE_OPTS, maxAge: 15 * 60 * 1000 })
-    .cookie('refreshToken', refresh, { ...COOKIE_OPTS, maxAge: 7 * 24 * 60 * 60 * 1000 });
+  res.cookie('accessToken', access, ACCESS_COOKIE).cookie('refreshToken', refresh, REFRESH_COOKIE);
 }
 
 // Shared referral helper — used by both email signup and Google signup
@@ -380,11 +381,12 @@ router.post(
       [user.id, refreshHash]
     );
     await createSession(user.id, refresh, req);
+    await bringBag(user.id, req.get('X-Session-Id'));
     await logLoginEvent(user.id, req, true, 'password_ok');
 
     res
-      .cookie('accessToken', access, { ...COOKIE_OPTS, maxAge: 15 * 60 * 1000 })
-      .cookie('refreshToken', refresh, { ...COOKIE_OPTS, maxAge: 7 * 24 * 60 * 60 * 1000 })
+      .cookie('accessToken', access, ACCESS_COOKIE)
+      .cookie('refreshToken', refresh, REFRESH_COOKIE)
       .status(201)
       .json({ user: userPayload(user) });
   })
@@ -705,60 +707,27 @@ router.post(
 // ── POST /api/auth/refresh ────────────────────────────────────────────────────
 
 router.post('/refresh', asyncHandler(async (req, res) => {
-  const token = req.cookies?.refreshToken;
-  if (!token) throw unauthorized();
-  let payload;
-  try { payload = jwt.verify(token, process.env.JWT_REFRESH_SECRET); }
-  catch { throw unauthorized('Bad refresh token'); }
-
-  const hash = crypto.createHash('sha256').update(token).digest('hex');
-  const stored = await query(
-    'SELECT id FROM refresh_tokens WHERE user_id = $1 AND token_hash = $2 AND expires_at > NOW()',
-    [payload.sub, hash]
-  );
-  if (!stored.rows[0]) throw unauthorized('Refresh token revoked');
-
-  // Check if the matching session has been revoked
-  const { rows: [session] } = await query(
-    'SELECT id, revoked_at FROM user_sessions WHERE token_hash = $1 AND user_id = $2',
-    [hash, payload.sub]
-  );
-  if (session?.revoked_at) throw unauthorized('Session has been revoked');
-
-  // Rotate
-  await query('DELETE FROM refresh_tokens WHERE id = $1', [stored.rows[0].id]);
-  const { rows } = await query(
-    `SELECT id, email, name, role, referral_code, store_credit_ghs, loyalty_points, loyalty_tier, loyalty_lifetime_points, totp_enabled,
-            avatar_url, email_verified,
-            google_id IS NOT NULL AS has_google,
-            password_hash IS NOT NULL AS has_password
-     FROM users WHERE id = $1`,
-    [payload.sub]
-  );
-  const user = rows[0];
-  if (!user) throw unauthorized();
-
-  const access = signAccess(user);
-  const refresh = signRefresh(user);
-  const refreshHash = crypto.createHash('sha256').update(refresh).digest('hex');
-  await query(
-    `INSERT INTO refresh_tokens (user_id, token_hash, expires_at)
-     VALUES ($1,$2, NOW() + INTERVAL '7 days')`,
-    [user.id, refreshHash]
-  );
-
-  // Rotate the session's token_hash to the new refresh token
-  if (session?.id) {
-    await query(
-      'UPDATE user_sessions SET token_hash = $1, last_seen_at = NOW() WHERE id = $2',
-      [refreshHash, session.id]
+  const { user, refresh } = await tx(async (c) => {
+    const signIn = await findSignIn(req.cookies?.refreshToken, c);
+    if (!signIn) throw unauthorized('Your sign-in has ended.');
+    const { rows: [found] } = await c.query(
+      `SELECT id, email, name, role, referral_code, store_credit_ghs, loyalty_points, loyalty_tier, loyalty_lifetime_points, totp_enabled,
+              avatar_url, email_verified,
+              google_id IS NOT NULL AS has_google,
+              password_hash IS NOT NULL AS has_password
+       FROM users WHERE id = $1`,
+      [signIn.user_id]
     );
-  }
+    // Another tab renewed it just now, so this browser has its new token already.
+    if (!signIn.current) return { user: found };
+    const token = signRefresh(found);
+    await replaceToken(c, signIn, token);
+    return { user: found, refresh: token };
+  });
 
-  res
-    .cookie('accessToken', access, { ...COOKIE_OPTS, maxAge: 15 * 60 * 1000 })
-    .cookie('refreshToken', refresh, { ...COOKIE_OPTS, maxAge: 7 * 24 * 60 * 60 * 1000 })
-    .json({ user: userPayload(user) });
+  res.cookie('accessToken', signAccess(user), ACCESS_COOKIE);
+  if (refresh) res.cookie('refreshToken', refresh, REFRESH_COOKIE);
+  res.json({ user: userPayload(user) });
 }));
 
 // ── POST /api/auth/logout ─────────────────────────────────────────────────────

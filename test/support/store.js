@@ -81,6 +81,7 @@ export async function openStore(name) {
   app.use(cookieParser());
   app.use('/api/webhooks', express.raw({ type: 'application/json' }), (await import('../../src/routes/webhooks.js')).default);
   app.use(express.json());
+  app.use('/api/cart', (await import('../../src/routes/cart.js')).default);
   app.use('/api/orders', (await import('../../src/routes/orders.js')).default);
   app.use('/api/checkout', (await import('../../src/routes/checkout.js')).default);
   app.use('/api/returns', (await import('../../src/routes/returns.js')).default);

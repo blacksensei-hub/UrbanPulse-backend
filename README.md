@@ -113,6 +113,12 @@ Vercel also runs three jobs once a day (`vercel.json`). Times are in UTC, which 
 
 To run one by hand on GitHub: Actions → run a scheduled job → Run workflow. It needs a repository secret named `CRON_SECRET`, with the same value as on Vercel.
 
+## Staying signed in, and the bag
+
+- **An access token lasts 15 minutes, a refresh token 7 days.** On a 401, the shop trades the refresh token for a new pair (`POST /api/auth/refresh`). Pages that also work without an account, like the bag and checkout, recognise the customer by the refresh token themselves (`optionalAuth`), so nobody turns into a guest by pausing.
+- **A replaced refresh token counts for another half minute,** for requests on their way and for tabs that renew at the same moment (`src/utils/signIns.js`). Once a sign-in has ended, none of its tokens count.
+- **What a guest put in their bag comes along when they sign in** (`src/utils/bag.js`). Something in both bags is kept once, with the larger number.
+
 ## Two-factor sign-in
 
 With it on, signing in takes the password or Google, and then a code: six digits from the authenticator app, or one of ten recovery codes (`src/routes/auth.js`).
@@ -154,7 +160,7 @@ The first two are counted in the database (`src/routes/auth.js`). The last is co
 
 Anyone else is told the order wasn't found. Without an account or that browser, a customer can still track the order with its number and their email or phone number.
 
-An order in an account is on its browser's list too, for 2 hours, in case the customer's sign-in lapses while they pay.
+An order in an account is on its browser's list too, for 2 hours, in case the customer's sign-in ends while they pay, or they pay in another browser.
 
 ## Changing an order as an admin
 
@@ -184,6 +190,7 @@ npm test           # pricing checks, then the tests in test/
 The tests go through the real routes. Among them:
 - `checkout.test.js`: order totals, coupons, store credit, stock (including two customers buying the last unit at once), and the Paystack payment that marks an order paid
 - `sign-in.test.js`: signing in with a password or Google, with and without two-factor sign-in, finding an account however its email address is written, how many wrong tries there are, what counts as being signed in, and what it takes to change how an account signs in or to delete it
+- `bag.test.js`: whose bag it is after a pause, when a sign-in has ended, and when a guest signs in
 - `order-access.test.js`: who can open an order, get its receipt, pay for it or return it, and coming back from Paystack
 - `order-expiry.test.js` and `money-back.test.js`: releasing unpaid orders, and refunds of every kind
 - `admin-orders.test.js` and `admin-new-order.test.js`: every way an admin can change or place an order, what each gives back, and what the customer is told
