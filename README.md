@@ -122,6 +122,12 @@ With it on, signing in takes the password or Google, and then a code: six digits
 - **After five wrong tries in 15 minutes,** at a code or at that password, the account has to wait, wherever they came from.
 - **A new password signs out every other device,** within 15 minutes.
 
+## Signing in with Google
+
+- **The first time, for an address that already has an account,** it takes that account's password, once. After that, Google is enough. The answer says `requires_password`, and the sign-in page asks for it.
+- **It isn't asked for** once Google or a password reset by email has confirmed the address, or if the account has no password yet, like one that the shop opened for an order.
+- **The first password reset by email** also removes a Google account that was linked before the address was confirmed. It can be linked again on the account page.
+
 ## Who can open an order
 
 `src/utils/orderAccess.js` decides who can see an order, its history and its receipt, and who can start its payment:

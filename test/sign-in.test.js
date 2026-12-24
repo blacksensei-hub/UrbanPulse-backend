@@ -37,6 +37,8 @@ before(async () => {
   store = await openStore(`urbanpulse_test_signin_${process.pid}`);
   customer = await account('customer', { twoStep: true });
   admin = await account('admin', { role: 'admin', twoStep: true });
+  // Both have used Google before, so it's enough for their first step.
+  await store.db.query("UPDATE users SET google_id = 'google-' || id WHERE id = ANY($1)", [[customer.id, admin.id]]);
 });
 after(async () => { if (!skip) await store.close(); });
 beforeEach(async () => {
@@ -102,6 +104,10 @@ async function signInWithCode(owner, code, browser = store.browser()) {
   await fromAnotherAddress();
   return (await enterCode(browser, await firstStep(signIn, browser, owner), code)).status;
 }
+
+const forgotPassword = ({ email }) => store.call('POST', '/api/auth/forgot-password', { body: { email } });
+const resetLinks = ({ email }) => store.mail.to(email).flatMap(({ body }) => body.match(/(?<=reset-password\?token=)\w+/) ?? []);
+const resetPassword = (token) => store.call('POST', '/api/auth/reset-password', { body: { token, password: NEW_PASSWORD } });
 
 const mine = (browser) => browser.call('GET', '/api/auth/me');
 const adminPage = (browser) => browser.call('GET', '/api/admin/orders');
@@ -329,6 +335,86 @@ describe('Google sign-in, and deleting an account', { skip }, () => {
   });
 });
 
+describe('Google, for an address that already has an account', { skip }, () => {
+  const withGoogle = (google, password, browser = store.browser()) => pickGoogle(browser, '/api/auth/google', google, { password });
+  const asksForPassword = ({ status, body }, email) => assert.deepEqual([status, body.requires_password, body.email, body.user], [409, true, email, undefined]);
+  // An email with a link, and a new password through that.
+  async function resetByEmail(owner) {
+    await fromAnotherAddress();
+    await forgotPassword(owner);
+    const { status, body } = await resetPassword(resetLinks(owner).at(-1));
+    assert.equal(status, 200);
+    return body;
+  }
+
+  test('takes the password, once', async () => {
+    const owner = await account('first-google');
+    const browser = store.browser();
+    asksForPassword(await withGoogle(owner, undefined, browser), owner.email);
+    refused(await withGoogle(owner, NEW_PASSWORD, browser), 'Incorrect password');
+    assert.equal((await mine(browser)).status, 401, 'not signed in yet');
+    assert.equal((await withGoogle(owner, PASSWORD, browser)).body.user?.id, owner.id);
+    assert.equal((await mine(browser)).body.user?.id, owner.id);
+    assert.equal((await withGoogle(owner)).body.user?.id, owner.id, 'Google is enough now');
+  });
+
+  test('and then the code, if two-step sign-in is on', async () => {
+    const owner = await account('first-google-code', { twoStep: true });
+    const browser = store.browser();
+    const { body } = await withGoogle(owner, PASSWORD, browser);
+    assert.deepEqual([body.requires_totp, body.user], [true, undefined]);
+    assert.equal((await enterCode(browser, body.challenge_token, codeFor(owner))).body.user?.id, owner.id);
+  });
+
+  test('five wrong passwords make it wait', async () => {
+    const owner = await account('first-google-guesses');
+    for (let wrong = 1; wrong <= 5; wrong += 1) refused(await withGoogle(owner, NEW_PASSWORD), 'Incorrect password');
+    await fromAnotherAddress();
+    assert.equal((await withGoogle(owner, PASSWORD)).status, 429);
+  });
+
+  test('finds the account however the address is written', async () => {
+    const email = 'Written-Differently@Example.test';
+    asksForPassword(await withGoogle({ ...(await account('written-differently')), email }), email);
+  });
+
+  test("doesn't take one from an account that has none yet", async () => { // the shop opened it for an order
+    const email = 'opened-by-the-shop@example.test';
+    const { id } = await store.one("INSERT INTO users (email, name) VALUES ($1, 'Name') RETURNING id", [email]);
+    assert.equal((await withGoogle({ id, email })).body.user?.id, id);
+  });
+
+  test("doesn't take it after a reset email, which confirms the address too", async () => {
+    const owner = await account('confirmed-by-reset');
+    assert.equal((await resetByEmail(owner)).google_removed, false);
+    assert.equal((await withGoogle(owner)).body.user?.id, owner.id);
+  });
+
+  test('linked to another Google account: that one stays, and the answer says what to do', async () => {
+    const owner = await account('other-google');
+    const other = { id: 'someone-else', email: 'someone-else@example.test' };
+    assert.equal((await pickGoogle(owner.browser, '/api/auth/google/link', other, { password: PASSWORD })).status, 200);
+    const { status, body } = await withGoogle(owner);
+    assert.equal(status, 409);
+    assert.match(body.message, /Use that one or your password, or reset your password\.$/);
+    assert.equal((await withGoogle(other)).body.user?.id, owner.id);
+  });
+
+  test('a reset email removes what was linked before the address was confirmed, and only that', async () => {
+    const owner = await account('reset-google');
+    const other = { id: 'before-the-reset', email: 'before-the-reset@example.test' };
+    const linkOther = async (password) => assert.equal((await pickGoogle(owner.browser, '/api/auth/google/link', other, { password })).status, 200);
+    const linked = async () => (await store.one('SELECT google_id FROM users WHERE id = $1', [owner.id])).google_id;
+    await linkOther(PASSWORD);
+    assert.equal((await resetByEmail(owner)).google_removed, true);
+    assert.equal(await linked(), null);
+    await signIn(owner.browser, owner, NEW_PASSWORD);
+    await linkOther(NEW_PASSWORD);
+    assert.equal((await resetByEmail(owner)).google_removed, false);
+    assert.equal(await linked(), 'google-before-the-reset');
+  });
+});
+
 describe('signing other devices out', { skip }, () => {
   // What a device gets when its sign-in runs out and it asks for a new one.
   const renewed = async (...browsers) => {
@@ -347,12 +433,11 @@ describe('signing other devices out', { skip }, () => {
 
   test('a password reset does it everywhere, and ends the other reset links', async () => {
     const owner = await account('reset-devices');
-    for (let link = 1; link <= 2; link += 1) await store.call('POST', '/api/auth/forgot-password', { body: { email: owner.email } });
-    const [token, other] = store.mail.to(owner.email).flatMap(({ body }) => body.match(/(?<=reset-password\?token=)\w+/) ?? []);
-    const reset = (link) => store.call('POST', '/api/auth/reset-password', { body: { token: link, password: NEW_PASSWORD } });
-    assert.equal((await reset(token)).status, 200);
+    for (let link = 1; link <= 2; link += 1) await forgotPassword(owner);
+    const [token, other] = resetLinks(owner);
+    assert.equal((await resetPassword(token)).status, 200);
     assert.deepEqual(await renewed(owner.browser), [401]);
-    assert.equal((await reset(other)).status, 400);
+    assert.equal((await resetPassword(other)).status, 400);
     assert.ok((await signIn(store.browser(), owner, NEW_PASSWORD)).body.user);
   });
 
@@ -432,7 +517,7 @@ describe('without two-step sign-in', { skip }, () => {
   for (const [name, step] of Object.entries(FIRST_STEPS)) {
     test(`${name} is enough`, async () => {
       const browser = store.browser();
-      const owner = await account(`one-step-${name.replace('the ', '')}`);
+      const owner = await account(`one-step-${name.replace('the ', '')}`, { password: step === signIn ? PASSWORD : null });
       assert.equal((await step(browser, owner)).status, 200);
       assert.equal((await mine(browser)).body.user?.id, owner.id);
     });
