@@ -128,6 +128,14 @@ With it on, signing in takes the password or Google, and then a code: six digits
 - **It isn't asked for** once Google or a password reset by email has confirmed the address, or if the account has no password yet, like one that the shop opened for an order.
 - **The first password reset by email** also removes a Google account that was linked before the address was confirmed. It can be linked again on the account page.
 
+## Too many tries
+
+- **Wrong passwords at sign-in:** after five in 15 minutes, for one account from one internet address, that address has to wait before it can sign in to that account. Nobody else does. Signing in, or a new password, starts the count again. An email without an account gets the same answers.
+- **Reset emails:** asking for one works three times an hour for one account. The links in them work for that long, and the answer is the same whether or not one went out. An admin can still send one from the customer's page.
+- **One internet address as a whole** has to wait after 50 refused requests in 15 minutes. Customers on mobile data often share one, so signing in right doesn't count. Opening an account and asking for a reset email do.
+
+The first two are counted in the database (`src/routes/auth.js`). The last is counted in memory by each running copy of the API (`src/utils/rateLimiter.js`), so it isn't exact on Vercel.
+
 ## Who can open an order
 
 `src/utils/orderAccess.js` decides who can see an order, its history and its receipt, and who can start its payment:
@@ -167,7 +175,7 @@ npm test           # pricing checks, then the tests in test/
 
 The tests go through the real routes. Among them:
 - `checkout.test.js`: order totals, coupons, store credit, stock (including two customers buying the last unit at once), and the Paystack payment that marks an order paid
-- `sign-in.test.js`: signing in with a password or Google, with and without two-factor sign-in, what counts as being signed in, and what it takes to change how an account signs in or to delete it
+- `sign-in.test.js`: signing in with a password or Google, with and without two-factor sign-in, how many wrong tries there are, what counts as being signed in, and what it takes to change how an account signs in or to delete it
 - `order-access.test.js`: who can open an order, get its receipt, pay for it or return it, and coming back from Paystack
 - `order-expiry.test.js` and `money-back.test.js`: releasing unpaid orders, and refunds of every kind
 - `admin-orders.test.js` and `admin-new-order.test.js`: every way an admin can change or place an order, what each gives back, and what the customer is told
