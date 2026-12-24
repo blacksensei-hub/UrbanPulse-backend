@@ -85,14 +85,14 @@ test('session cookies, the Authorization header and query secrets are blanked', 
     url: 'https://api.example.com/api/orders?page=2&token=abc#top',
     query_string: 'page=2&token=abc',
     headers: { 'content-type': 'application/json', authorization: 'Bearer abc', cookie: 'accessToken=a; theme=dark' },
-    cookies: { accessToken: 'a', refreshToken: 'r', theme: 'dark' },
+    cookies: { accessToken: 'a', refreshToken: 'r', orderTokens: 'o', theme: 'dark' },
   });
   assert.deepEqual(request, {
     method: 'GET',
     url: `https://api.example.com/api/orders?page=2&token=${FILTERED}#top`,
     query_string: `page=2&token=${FILTERED}`,
     headers: { 'content-type': 'application/json', authorization: FILTERED, cookie: FILTERED },
-    cookies: { accessToken: FILTERED, refreshToken: FILTERED, theme: 'dark' },
+    cookies: { accessToken: FILTERED, refreshToken: FILTERED, orderTokens: FILTERED, theme: 'dark' },
   });
 });
 

@@ -197,6 +197,8 @@ We do not sell, rent, or trade your personal data to advertisers or any other th
 ## 5. Cookies and tracking
 We use session cookies to keep you logged in during your visit. These are strictly necessary and cannot be turned off without breaking authentication.
 
+When you place an order, a cookie also lets your browser open it again, such as when you come back from paying. It lasts up to 30 days, and signing out clears it.
+
 We count visits ourselves, anonymously: for each day we keep how many times each page was viewed, which site or tagged link a visit came from, and whether it was a phone, tablet or desktop. We do not store IP addresses, set cookies for this, or link a count to you or your account, and if you reject analytics in the cookie banner while signed in, your visits are not counted at all.
 
 We do not currently use any third-party analytics trackers or advertising pixels. If this changes, we will update this policy and notify registered users.

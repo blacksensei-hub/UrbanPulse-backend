@@ -13,6 +13,7 @@ import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 
 import { createTestDatabase, dropTestDatabase, skipReason } from './support/testdb.js';
+import { cookiesFrom } from './support/store.js';
 
 // false, not null: node:test treats `skip: null` as "skip".
 const skip = skipReason() || false;
@@ -167,7 +168,7 @@ async function placeOrder({ variantId, qty = 1, user, body = {} }) {
     method: 'POST', headers,
     body: JSON.stringify({ shipping_address: address, email: user?.email ?? 'guest@example.test', ...body }),
   });
-  return { status: res.status, body: await res.json(), headers };
+  return { status: res.status, body: await res.json(), headers: { ...headers, cookie: cookiesFrom(res) } };
 }
 
 // Places an order and pays for it in full through Paystack.

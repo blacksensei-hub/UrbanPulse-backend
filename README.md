@@ -50,7 +50,7 @@ Put these in `.env`. Only the first group is needed to start; the rest switch fe
 | Variable | What it's for |
 |---|---|
 | `DATABASE_URL` | PostgreSQL connection string. SSL is used only when `NODE_ENV=production` |
-| `JWT_SECRET`, `JWT_REFRESH_SECRET` | Sign the sign-in and refresh tokens. Long random strings |
+| `JWT_SECRET`, `JWT_REFRESH_SECRET` | Sign the sign-in and refresh tokens, and the list of orders a guest's browser can open. Long random strings |
 | `FRONTEND_URL` | Where the storefront runs, for example `http://localhost:5173`. Used for CORS and for links in emails |
 | `PORT` | Defaults to `5000` |
 | `JWT_EXPIRES_IN`, `JWT_REFRESH_EXPIRES_IN` | Token lifetimes. Default `15m` and `7d` |
@@ -113,6 +113,27 @@ Vercel also runs three jobs once a day (`vercel.json`). Times are in UTC, which 
 
 To run one by hand on GitHub: Actions → run a scheduled job → Run workflow. It needs a repository secret named `CRON_SECRET`, with the same value as on Vercel.
 
+## Two-factor sign-in
+
+With it on, signing in takes the password or Google, and then a code: six digits from the authenticator app, or one of ten recovery codes (`src/routes/auth.js`).
+
+- **A code works once.** One from the app is good for its own half minute, and for the ones just before and after.
+- **Changing how an account signs in, or deleting it,** takes the current password. That goes for a new password, two-factor sign-in on or off, and linking or removing Google. An account without a password gives a code instead, but has to set a password before it can remove Google or be deleted.
+- **After five wrong tries in 15 minutes,** at a code or at that password, the account has to wait, wherever they came from.
+- **A new password signs out every other device,** within 15 minutes.
+
+## Who can open an order
+
+`src/utils/orderAccess.js` decides who can see an order, its history and its receipt, and who can start its payment:
+
+- **Customers** open the orders in their account. **Admins** open any order, but only the buyer can start its payment from the shop.
+- **Guests** open the orders placed in their browser, for 30 days. The browser keeps them on a signed list, in a cookie called `orderTokens`. Signing out clears it.
+- **After paying**, the order also opens in the browser Paystack sends the customer back to, if that's within half an hour. So the thank-you page works for payment links an admin emails.
+
+Anyone else is told the order wasn't found. Without an account or that browser, a customer can still track the order with its number and their email or phone number.
+
+An order in an account is on its browser's list too, for 2 hours, in case the customer's sign-in lapses while they pay.
+
 ## Changing an order as an admin
 
 The status menu, the bulk buttons, Edit order, Force status and the cash-on-delivery buttons all follow the rules in `src/utils/orderStatus.js`:
@@ -149,6 +170,8 @@ npm test           # pricing checks, then the tests in test/
 
 The tests go through the real routes. Among them:
 - `checkout.test.js`: order totals, coupons, store credit, stock (including two customers buying the last unit at once), and the Paystack payment that marks an order paid
+- `sign-in.test.js`: signing in with a password or Google, with and without two-factor sign-in, what counts as being signed in, and what it takes to change how an account signs in or to delete it
+- `order-access.test.js`: who can open an order, get its receipt, pay for it or return it, and coming back from Paystack
 - `order-expiry.test.js` and `money-back.test.js`: releasing unpaid orders, and refunds of every kind
 - `admin-orders.test.js` and `admin-new-order.test.js`: every way an admin can change or place an order, what each gives back, and what the customer is told
 - `abandoned-cart.test.js`: who gets the email about a bag left behind, and that checkout accepts the code in it

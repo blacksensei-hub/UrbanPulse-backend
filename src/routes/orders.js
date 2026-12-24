@@ -1,7 +1,7 @@
 import express from 'express';
 import { body, validationResult } from 'express-validator';
 import { query, tx } from '../db/index.js';
-import { asyncHandler, badRequest, forbidden, notFound, generateOrderNumber } from '../utils/helpers.js';
+import { asyncHandler, badRequest, generateOrderNumber } from '../utils/helpers.js';
 import { optionalAuth, requireAuth, viewAsMiddleware, rejectViewAsWrites } from '../middleware/auth.js';
 import { releaseOverdueOrders } from '../middleware/releaseOverdue.js';
 import { generateReceiptPDF } from '../utils/receipt.js';
@@ -11,6 +11,7 @@ import { logger } from '../utils/logger.js';
 import { shippingFor, bundleDiscount, orderTotals } from '../utils/pricing.js';
 import { resolveCoupon } from '../utils/coupons.js';
 import { addOrderItem } from '../utils/orderItems.js';
+import { openOrder, rememberOrder } from '../utils/orderAccess.js';
 import { lookupLimiter } from '../utils/rateLimiter.js';
 
 const featureDisabled = () => Object.assign(new Error('This feature is currently disabled'), { status: 503 });
@@ -271,6 +272,7 @@ router.post(
       return o.rows[0];
     });
 
+    rememberOrder(req, res, order);
     const response = order.payment_method === 'cod'
       ? { ...order, awaiting_confirmation: true }
       : order;
@@ -347,14 +349,8 @@ router.get('/user/me', requireAuth, viewAsMiddleware, asyncHandler(async (req, r
 }));
 
 // GET /api/orders/:id/receipt.pdf — must appear before /:id to avoid route shadowing
-router.get('/:id/receipt.pdf', requireAuth, asyncHandler(async (req, res) => {
-  const { rows: [order] } = await query('SELECT * FROM orders WHERE id = $1', [req.params.id]);
-  if (!order) throw notFound("We couldn't find that order.");
-
-  // Ownership — admin bypasses; customers must own the order
-  if (order.user_id && order.user_id !== req.user.id && req.user.role !== 'admin') {
-    throw forbidden('Access denied');
-  }
+router.get('/:id/receipt.pdf', optionalAuth, asyncHandler(async (req, res) => {
+  const order = await openOrder(req, req.params.id);
 
   // Eligibility — only paid or COD-delivered orders
   const isCOD   = order.payment_method === 'cod';
@@ -396,11 +392,7 @@ router.get('/:id/receipt.pdf', requireAuth, asyncHandler(async (req, res) => {
 
 // GET /api/orders/:id/history
 router.get('/:id/history', optionalAuth, asyncHandler(async (req, res) => {
-  const { rows: [order] } = await query('SELECT id, user_id FROM orders WHERE id = $1', [req.params.id]);
-  if (!order) throw notFound("We couldn't find that order.");
-  if (req.user && order.user_id && order.user_id !== req.user.id && req.user.role !== 'admin') {
-    throw notFound("We couldn't find that order.");
-  }
+  const order = await openOrder(req, req.params.id);
   const { rows } = await query(
     'SELECT id, status, note, created_at FROM order_status_history WHERE order_id = $1 ORDER BY created_at ASC',
     [order.id]
@@ -410,12 +402,7 @@ router.get('/:id/history', optionalAuth, asyncHandler(async (req, res) => {
 
 // GET /api/orders/:id
 router.get('/:id', optionalAuth, asyncHandler(async (req, res) => {
-  const { rows } = await query('SELECT * FROM orders WHERE id = $1', [req.params.id]);
-  const order = rows[0];
-  if (!order) throw notFound("We couldn't find that order.");
-  if (req.user && order.user_id && order.user_id !== req.user.id && req.user.role !== 'admin') {
-    throw notFound("We couldn't find that order.");
-  }
+  const order = await openOrder(req, req.params.id);
   delete order.admin_notes; // the store's own notes, not the customer's
   // Joined through product_variants since order_items only stores variant_id — needed so the
   // customer-facing "write a review" action on a delivered order (Account.jsx) knows which

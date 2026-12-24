@@ -1,0 +1,445 @@
+// test/sign-in.test.js
+//
+// What counts as being signed in: a finished sign-in, and nothing else the API
+// signs. With two-step sign-in on, finishing takes the password or Google, and
+// then a code. Also here: changing how an account signs in, deleting it, signing
+// other devices out, and what else has a token of its own: renewing a sign-in,
+// viewing the store as a customer, and unsubscribe links.
+
+import { after, before, beforeEach, describe, mock, test } from 'node:test';
+import assert from 'node:assert/strict';
+
+import bcrypt from 'bcryptjs';
+import { OAuth2Client } from 'google-auth-library';
+import { generateSecret, generateSync } from 'otplib';
+
+import { skipReason } from './support/testdb.js';
+import { openStore } from './support/store.js';
+import { authLimiter } from '../src/utils/rateLimiter.js';
+
+// false, not null: node:test treats `skip: null` as "skip".
+const skip = skipReason() || false;
+
+const PASSWORD = 'a-test-password';
+const NEW_PASSWORD = 'another-test-password';
+let store;
+let customer; // both have two-step sign-in on
+let admin;
+
+// A code works once, so the clock stands still here and is moved on for each one.
+// A sign-in lasts a day, to outlive all of that.
+let now = Date.now();
+mock.method(Date, 'now', () => now);
+process.env.JWT_EXPIRES_IN = '1d';
+
+before(async () => {
+  if (skip) return;
+  store = await openStore(`urbanpulse_test_signin_${process.pid}`);
+  customer = await account('customer', { twoStep: true });
+  admin = await account('admin', { role: 'admin', twoStep: true });
+});
+after(async () => { if (!skip) await store.close(); });
+beforeEach(async () => {
+  if (skip) return;
+  await store.fresh();
+  await store.db.query('DELETE FROM login_events'); // it holds the wrong codes that count
+  await fromAnotherAddress();
+});
+
+// Tries are counted for each address too. This starts that count again.
+const fromAnotherAddress = () => Promise.all(['127.0.0.1', '::ffff:127.0.0.1'].map((ip) => authLimiter.resetKey(ip)));
+
+// The store hashes slowly on purpose. Here that would only make the tests slow.
+const quickHash = (secret) => bcrypt.hashSync(secret, 4);
+
+// An account, with its owner signed in on `browser`. Without a password, they use
+// Google.
+async function account(name, { role = 'customer', password = PASSWORD, twoStep = false } = {}) {
+  const email = `${name}@example.test`;
+  const { id } = await store.one('INSERT INTO users (email, name, role, password_hash) VALUES ($1, $2, $3, $4) RETURNING id', [email, name, role, password && quickHash(password)]);
+  const owner = { id, email, browser: store.browser() };
+  await (password ? signIn : signInWithGoogle)(owner.browser, owner);
+  await fromAnotherAddress();
+  if (twoStep) {
+    Object.assign(owner, { secret: generateSecret(), recoveryCodes: ['RECOVER2', 'RECOVER3', 'RECOVER4'] });
+    await store.db.query('UPDATE users SET totp_enabled = true, totp_secret = $1, totp_recovery_codes = $2 WHERE id = $3', [owner.secret, JSON.stringify(owner.recoveryCodes.map(quickHash)), id]);
+  }
+  return owner;
+}
+
+// The next code on their phone, in the middle of its half minute.
+function codeFor({ secret }) {
+  now = (Math.floor(now / 30_000) + 1.5) * 30_000;
+  return generateSync({ secret });
+}
+
+const signIn = (browser, { email }, password = PASSWORD) => browser.call('POST', '/api/auth/login', { body: { email, password } });
+const enterCode = (browser, challenge_token, code) => browser.call('POST', '/api/auth/login/verify-totp', { body: { challenge_token, code } });
+
+// Somebody picks their Google account, and the store asks Google whose it is.
+async function pickGoogle(browser, path, { id, email }, proof) {
+  const payload = { sub: `google-${id}`, email, email_verified: true, name: 'Name On Google' };
+  const google = mock.method(OAuth2Client.prototype, 'verifyIdToken', async () => ({ getPayload: () => payload }));
+  try {
+    return await browser.call('POST', path, { body: { id_token: 'from-google', ...proof } });
+  } finally {
+    google.mock.restore();
+  }
+}
+const signInWithGoogle = (browser, account) => pickGoogle(browser, '/api/auth/google', account);
+
+// The first step of each way to sign in. Its answer goes back with the code.
+const FIRST_STEPS = { 'the password': signIn, Google: signInWithGoogle };
+
+async function firstStep(step, browser, account) {
+  const { status, body } = await step(browser, account);
+  assert.deepEqual([status, body.requires_totp, body.user], [200, true, undefined]);
+  return body.challenge_token;
+}
+
+// Both steps, with all of an address's tries left. Answers with the status.
+async function signInWithCode(owner, code, browser = store.browser()) {
+  await fromAnotherAddress();
+  return (await enterCode(browser, await firstStep(signIn, browser, owner), code)).status;
+}
+
+const mine = (browser) => browser.call('GET', '/api/auth/me');
+const adminPage = (browser) => browser.call('GET', '/api/admin/orders');
+
+for (const [name, step] of Object.entries(FIRST_STEPS)) {
+  describe(`two-step sign-in with ${name}`, { skip }, () => {
+    test(`${name} and then the code signs a customer in`, async () => {
+      const browser = store.browser();
+      const answer = await firstStep(step, browser, customer);
+      assert.equal((await mine(browser)).status, 401, 'not before the code');
+      const { status, body } = await enterCode(browser, answer, codeFor(customer));
+      assert.deepEqual([status, body.user?.email], [200, customer.email]);
+      assert.equal((await mine(browser)).status, 200);
+      assert.equal((await adminPage(browser)).status, 403);
+    });
+
+    test(`${name} and then the code opens the admin to an admin`, async () => {
+      const browser = store.browser();
+      const answer = await firstStep(step, browser, admin);
+      assert.equal((await adminPage(browser)).status, 401, 'not before the code');
+      assert.equal((await enterCode(browser, answer, codeFor(admin))).status, 200);
+      assert.equal((await adminPage(browser)).status, 200);
+    });
+  });
+}
+
+describe('the code', { skip }, () => {
+  test("a wrong one doesn't sign anybody in", async () => {
+    const browser = store.browser();
+    const answer = await firstStep(signIn, browser, customer);
+    const right = codeFor(customer);
+    const { status, body } = await enterCode(browser, answer, String((Number(right) + 1) % 1e6).padStart(6, '0'));
+    assert.deepEqual([status, body], [401, { error: 'Invalid code' }]);
+    assert.deepEqual(browser.jar, {});
+  });
+
+  test('a recovery code works instead, once', async () => {
+    const [code] = customer.recoveryCodes;
+    const first = store.browser();
+    assert.equal((await enterCode(first, await firstStep(signIn, first, customer), code)).status, 200);
+    assert.equal((await mine(first)).status, 200);
+    const second = store.browser();
+    assert.equal((await enterCode(second, await firstStep(signIn, second, customer), code)).status, 401);
+    assert.deepEqual(second.jar, {});
+  });
+
+  test('works once, and none before it works afterwards', async () => {
+    const [before, code] = [codeFor(customer), codeFor(customer)];
+    assert.equal(await signInWithCode(customer, code), 200);
+    assert.equal(await signInWithCode(customer, code), 401);
+    assert.equal(await signInWithCode(customer, before), 401);
+    assert.equal(await signInWithCode(customer, codeFor(customer)), 200);
+  });
+
+  test('works half a minute early or late, and no more', async () => {
+    const codes = [1, 2, 3, 4, 5].map(() => codeFor(customer));
+    now -= 60_000; // back to the third
+    const answers = [];
+    for (const code of codes) answers.push(await signInWithCode(customer, code));
+    now += 60_000;
+    assert.deepEqual(answers, [401, 200, 200, 200, 401]);
+  });
+
+  for (const [kind, codeOf] of Object.entries({ 'from the app': codeFor, 'for recovery': (owner) => owner.recoveryCodes[1] })) {
+    test(`one ${kind}, sent twice at the same moment, works once`, async () => {
+      const code = codeOf(customer);
+      const tries = [];
+      for (const browser of [store.browser(), store.browser()]) tries.push([browser, await firstStep(signIn, browser, customer), code]);
+      const answers = await Promise.all(tries.map((entered) => enterCode(...entered)));
+      assert.deepEqual(answers.map((answer) => answer.status).sort(), [200, 401]);
+    });
+  }
+
+  test('after five tries in all, there is a wait', async () => {
+    const browser = store.browser();
+    const answer = await firstStep(signIn, browser, admin);
+    for (let tries = 2; tries <= 5; tries += 1) assert.equal((await enterCode(browser, answer, 'WRONGONE')).status, 401);
+    assert.equal((await enterCode(browser, answer, codeFor(admin))).status, 429);
+    assert.deepEqual(browser.jar, {});
+  });
+
+  test('five wrong ones make the account wait, from whatever address', async () => {
+    for (let wrong = 1; wrong <= 5; wrong += 1) assert.equal(await signInWithCode(customer, 'WRONGONE'), 401);
+    assert.equal(await signInWithCode(customer, codeFor(customer)), 429);
+    assert.equal(await signInWithCode(admin, codeFor(admin)), 200, 'only that account');
+    await store.db.query("UPDATE login_events SET created_at = created_at - INTERVAL '15 minutes'");
+    assert.equal(await signInWithCode(customer, codeFor(customer)), 200);
+  });
+
+  test("wrong passwords don't make it wait", async () => {
+    for (let wrong = 1; wrong <= 5; wrong += 1) assert.equal((await signIn(store.browser(), customer, 'a-wrong-password')).status, 401);
+    assert.equal(await signInWithCode(customer, codeFor(customer)), 200);
+  });
+});
+
+const change = (browser, what, body) => browser.call('POST', `/api/auth/${what}`, { body });
+const refused = ({ status, body }, reason) => assert.deepEqual([status, body.error], [400, reason]);
+
+describe('changing the password or two-step sign-in', { skip }, () => {
+  test('a new password takes the current one', async () => {
+    const owner = await account('new-password');
+    refused(await change(owner.browser, 'password/set', { password: NEW_PASSWORD }), 'Enter your current password.');
+    refused(await change(owner.browser, 'password/set', { password: NEW_PASSWORD, current_password: NEW_PASSWORD }), 'Incorrect password');
+    assert.equal((await signIn(store.browser(), owner)).status, 200, 'nothing changed');
+    assert.equal((await change(owner.browser, 'password/set', { password: NEW_PASSWORD, current_password: PASSWORD })).status, 200);
+    assert.equal((await signIn(store.browser(), owner)).status, 401);
+    assert.equal((await signIn(store.browser(), owner, NEW_PASSWORD)).status, 200);
+  });
+
+  test('switching it on takes the password, and a code to confirm', async () => {
+    const owner = await account('switching-on');
+    refused(await change(owner.browser, 'totp/setup'), 'Enter your current password.');
+    const { status, body } = await change(owner.browser, 'totp/setup', { password: PASSWORD });
+    assert.deepEqual([status, body.recovery_codes?.length], [200, 10]);
+    assert.ok((await signIn(store.browser(), owner)).body.user, "it isn't on yet");
+    Object.assign(owner, { secret: (await store.one('SELECT totp_secret FROM users WHERE id = $1', [owner.id])).totp_secret });
+    refused(await change(owner.browser, 'totp/enable', { code: '12345' }), 'Invalid verification code');
+    const code = codeFor(owner);
+    assert.equal((await change(owner.browser, 'totp/enable', { code })).status, 200);
+    assert.equal(await signInWithCode(owner, code), 401, 'used already');
+    assert.equal(await signInWithCode(owner, codeFor(owner)), 200);
+    assert.equal(await signInWithCode(owner, body.recovery_codes[0]), 200);
+  });
+
+  test("while it's on, the authenticator in use stays", async () => {
+    const owner = await account('in-use', { twoStep: true });
+    refused(await change(owner.browser, 'totp/setup', { password: PASSWORD }), 'Two-factor authentication is already on. Disable it first to set it up again.');
+    assert.equal(await signInWithCode(owner, codeFor(owner)), 200);
+    assert.equal(await signInWithCode(owner, owner.recoveryCodes[0]), 200);
+  });
+
+  test('switching it off takes the password', async () => {
+    const owner = await account('switching-off', { twoStep: true });
+    refused(await change(owner.browser, 'totp/disable', { code: codeFor(owner) }), 'Enter your current password.');
+    refused(await change(owner.browser, 'totp/disable', { password: NEW_PASSWORD }), 'Incorrect password');
+    assert.equal((await change(owner.browser, 'totp/disable', { password: PASSWORD })).status, 200);
+    assert.ok((await signIn(store.browser(), owner)).body.user);
+  });
+
+  test('without a password, both take a code', async () => {
+    const owner = await account('only-google', { password: null, twoStep: true });
+    for (const [what, body] of [['totp/disable', {}], ['password/set', { password: NEW_PASSWORD }]]) {
+      refused(await change(owner.browser, what, body), 'Enter a code from your authenticator app, or a recovery code.');
+      refused(await change(owner.browser, what, { ...body, code: 'WRONGONE' }), 'Invalid code');
+    }
+    assert.equal((await change(owner.browser, 'totp/disable', { code: owner.recoveryCodes[0] })).status, 200);
+    assert.ok((await signInWithGoogle(store.browser(), owner)).body.user);
+  });
+
+  test('a first password takes a code if two-step sign-in is on, and nothing if not', async () => {
+    const codes = await account('first-password-code', { password: null, twoStep: true });
+    assert.equal((await change(codes.browser, 'password/set', { password: NEW_PASSWORD, code: codeFor(codes) })).status, 200);
+    const none = await account('first-password', { password: null });
+    assert.equal((await change(none.browser, 'password/set', { password: NEW_PASSWORD })).status, 200);
+    assert.ok((await signIn(store.browser(), none, NEW_PASSWORD)).body.user);
+  });
+
+  test('five wrong passwords make it wait, and signing in still works', async () => {
+    const owner = await account('guesses');
+    for (let wrong = 1; wrong <= 5; wrong += 1) refused(await change(owner.browser, 'totp/setup', { password: NEW_PASSWORD }), 'Incorrect password');
+    assert.equal((await change(owner.browser, 'password/set', { password: NEW_PASSWORD, current_password: PASSWORD })).status, 429);
+    assert.equal((await signIn(store.browser(), owner)).status, 200);
+  });
+
+  test('wrong codes count towards the same five as at sign-in', async () => {
+    const owner = await account('counted', { password: null, twoStep: true });
+    for (let wrong = 1; wrong <= 5; wrong += 1) refused(await change(owner.browser, 'totp/disable', { code: 'WRONGONE' }), 'Invalid code');
+    assert.equal((await change(owner.browser, 'totp/disable', { code: codeFor(owner) })).status, 429);
+    const browser = store.browser();
+    assert.equal((await enterCode(browser, await firstStep(signInWithGoogle, browser, owner), codeFor(owner))).status, 429);
+  });
+});
+
+describe('Google sign-in, and deleting an account', { skip }, () => {
+  const link = (browser, google, proof) => pickGoogle(browser, '/api/auth/google/link', google, proof);
+  const unlink = (browser, body) => browser.call('DELETE', '/api/auth/google/link', { body });
+  const remove = (browser, body) => browser.call('POST', '/api/auth/me/delete-account', { body });
+  const linked = async ({ id }) => (await store.one('SELECT google_id FROM users WHERE id = $1', [id])).google_id;
+
+  test('linking Google takes the password', async () => {
+    const owner = await account('linking');
+    const google = { id: 'other-address', email: 'other-address@example.test' };
+    refused(await link(owner.browser, google), 'Enter your current password.');
+    refused(await link(owner.browser, google, { password: NEW_PASSWORD }), 'Incorrect password');
+    assert.equal(await linked(owner), null);
+    assert.equal((await link(owner.browser, google, { password: PASSWORD })).status, 200);
+    assert.equal((await signInWithGoogle(store.browser(), google)).body.user.id, owner.id);
+  });
+
+  test('the linked one stays until it is removed', async () => {
+    const owner = await account('linked', { password: null });
+    const { status, body } = await link(owner.browser, { id: 'second', email: 'second@example.test' });
+    assert.deepEqual([status, body.error], [409, 'Another Google account is linked. Remove it first.']);
+    assert.equal((await signInWithGoogle(store.browser(), owner)).body.user.id, owner.id);
+    assert.equal((await link(owner.browser, owner)).status, 200, 'the same one again');
+  });
+
+  test('removing Google takes the password, so there has to be one', async () => {
+    const owner = await account('unlinking', { password: null });
+    assert.match((await unlink(owner.browser)).body.message, /^Set a password first/);
+    assert.equal((await change(owner.browser, 'password/set', { password: PASSWORD })).status, 200);
+    refused(await unlink(owner.browser), 'Enter your current password.');
+    refused(await unlink(owner.browser, { password: NEW_PASSWORD }), 'Incorrect password');
+    assert.equal(await linked(owner), `google-${owner.id}`);
+    assert.equal((await unlink(owner.browser, { password: PASSWORD })).status, 200);
+    assert.equal(await linked(owner), null);
+  });
+
+  test('deleting an account takes the password too', async () => {
+    const owner = await account('deleting', { password: null });
+    assert.match((await remove(owner.browser)).body.message, /^Set a password first/);
+    assert.equal((await change(owner.browser, 'password/set', { password: PASSWORD })).status, 200);
+    refused(await remove(owner.browser), 'Enter your current password.');
+    refused(await remove(owner.browser, { password: NEW_PASSWORD }), 'Incorrect password');
+    assert.equal((await signIn(store.browser(), owner)).status, 200, 'still there');
+    assert.equal((await remove(owner.browser, { password: PASSWORD })).status, 200);
+    assert.equal((await signIn(store.browser(), owner)).status, 401);
+  });
+
+  test('wrong passwords count towards the same five everywhere', async () => {
+    const owner = await account('everywhere');
+    const tries = [(body) => link(owner.browser, owner, body), (body) => unlink(owner.browser, body), (body) => remove(owner.browser, body)];
+    for (const wrong of [...tries, ...tries].slice(0, 5)) refused(await wrong({ password: NEW_PASSWORD }), 'Incorrect password');
+    for (const right of tries) assert.equal((await right({ password: PASSWORD })).status, 429);
+  });
+});
+
+describe('signing other devices out', { skip }, () => {
+  // What a device gets when its sign-in runs out and it asks for a new one.
+  const renewed = async (...browsers) => {
+    const answers = [];
+    for (const browser of browsers) answers.push((await browser.call('POST', '/api/auth/refresh')).status);
+    return answers;
+  };
+
+  test('a new password does it, except where it was changed', async () => {
+    const owner = await account('new-password-devices');
+    const phone = store.browser(); // signed in at the same moment
+    await signIn(phone, owner);
+    assert.equal((await change(owner.browser, 'password/set', { password: NEW_PASSWORD, current_password: PASSWORD })).status, 200);
+    assert.deepEqual(await renewed(owner.browser, phone), [200, 401]);
+  });
+
+  test('a password reset does it everywhere, and ends the other reset links', async () => {
+    const owner = await account('reset-devices');
+    for (let link = 1; link <= 2; link += 1) await store.call('POST', '/api/auth/forgot-password', { body: { email: owner.email } });
+    const [token, other] = store.mail.to(owner.email).flatMap(({ body }) => body.match(/(?<=reset-password\?token=)\w+/) ?? []);
+    const reset = (link) => store.call('POST', '/api/auth/reset-password', { body: { token: link, password: NEW_PASSWORD } });
+    assert.equal((await reset(token)).status, 200);
+    assert.deepEqual(await renewed(owner.browser), [401]);
+    assert.equal((await reset(other)).status, 400);
+    assert.ok((await signIn(store.browser(), owner, NEW_PASSWORD)).body.user);
+  });
+
+  test('"Sign out everywhere else" does it, and codes that were used stay used', async () => {
+    const owner = await account('everywhere-else', { twoStep: true });
+    const phone = store.browser();
+    const code = codeFor(owner);
+    assert.equal(await signInWithCode(owner, code, phone), 200);
+    assert.equal((await change(owner.browser, 'sessions/revoke-all-others')).status, 200);
+    assert.deepEqual(await renewed(owner.browser, phone), [200, 401]);
+    assert.equal(await signInWithCode(owner, code), 401);
+  });
+});
+
+// Everything else the API signs, as its owner comes by it.
+const OTHER_TOKENS = {
+  'the answer to the password, before the code': (account) => firstStep(signIn, store.browser(), account),
+  'the answer to Google, before the code': (account) => firstStep(signInWithGoogle, store.browser(), account),
+  'an unsubscribe link': async ({ browser }) => (await browser.call('GET', '/api/auth/me/unsubscribe-link')).body.url.split('/').pop(),
+  'the cookie that renews a sign-in': ({ browser }) => browser.jar.refreshToken,
+  'the list of orders placed in a browser': ({ browser }) => browser.jar.orderTokens,
+  'viewing the store as a customer': async () => (await store.admin('POST', `/view-as/${customer.id}`)).body.token,
+};
+
+describe('only a finished sign-in counts', { skip }, () => {
+  let order; // in the admin's own account
+  const placed = async () => (order ??= await store.placeOrder({ variantId: (await store.product()).variantId, user: admin, browser: admin.browser }));
+
+  for (const [what, get] of Object.entries(OTHER_TOKENS)) {
+    test(`${what}: not signed in`, async () => {
+      const { id } = await placed();
+      const token = await get(admin);
+      assert.equal(typeof token, 'string');
+      for (const visitor of [store.browser({ accessToken: token }), { call: (method, path) => store.call(method, path, { token }) }]) {
+        assert.equal((await mine(visitor)).status, 401);
+        assert.equal((await adminPage(visitor)).status, 401);
+        assert.equal((await visitor.call('GET', `/api/orders/${id}`)).status, 404);
+      }
+    });
+  }
+
+  test("a finished one doesn't stand in for any of the others", async () => {
+    const { token } = await store.customer();
+    const code = await enterCode(store.browser(), token, codeFor(customer));
+    assert.deepEqual([code.status, code.body.error], [401, 'Your sign-in timed out. Enter your email and password again.']);
+    assert.equal((await store.call('GET', `/api/auth/unsubscribe/${token}`)).status, 400);
+    const seen = await store.call('GET', '/api/auth/me', { token: store.adminToken, headers: { 'x-view-as-token': token } });
+    assert.equal(seen.body.user.id, store.adminId);
+  });
+});
+
+describe('what each of the others is for still works', { skip }, () => {
+  test('a sign-in that has run out is renewed', async () => {
+    const browser = store.browser();
+    await enterCode(browser, await firstStep(signIn, browser, customer), codeFor(customer));
+    delete browser.jar.accessToken;
+    assert.equal((await mine(browser)).status, 401);
+    assert.equal((await browser.call('POST', '/api/auth/refresh')).status, 200);
+    assert.equal((await mine(browser)).body.user.id, customer.id);
+  });
+
+  test('an admin sees the store as a customer, while signed in themselves', async () => {
+    const headers = { 'x-view-as-token': await OTHER_TOKENS['viewing the store as a customer']() };
+    const seen = await store.call('GET', '/api/auth/me', { token: store.adminToken, headers });
+    assert.equal(seen.body.user.id, customer.id);
+    assert.equal((await store.call('GET', '/api/auth/me', { headers })).status, 401);
+  });
+
+  test('an unsubscribe link unsubscribes, without signing in', async () => {
+    const { status, body } = await store.call('GET', `/api/auth/unsubscribe/${await OTHER_TOKENS['an unsubscribe link'](customer)}`);
+    assert.equal(status, 200);
+    assert.match(body.toString(), /unsubscribed/);
+  });
+});
+
+describe('without two-step sign-in', { skip }, () => {
+  for (const [name, step] of Object.entries(FIRST_STEPS)) {
+    test(`${name} is enough`, async () => {
+      const browser = store.browser();
+      const owner = await account(`one-step-${name.replace('the ', '')}`);
+      assert.equal((await step(browser, owner)).status, 200);
+      assert.equal((await mine(browser)).body.user?.id, owner.id);
+    });
+  }
+
+  test('an account with no role on record can sign in too', async () => {
+    const { id, browser } = await account('no-role', { role: null });
+    assert.equal((await mine(browser)).body.user?.id, id);
+  });
+});
