@@ -108,7 +108,7 @@ router.post('/', requireAuth, asyncHandler(async (req, res) => {
 // GET /api/returns/me
 router.get('/me', requireAuth, asyncHandler(async (req, res) => {
   const { rows } = await query(
-    `SELECT r.*, COUNT(ri.id)::int AS item_count
+    `SELECT r.*, COALESCE(SUM(ri.quantity), 0)::int AS item_count
      FROM returns r
      LEFT JOIN return_items ri ON ri.return_id = r.id
      WHERE r.user_id = $1
