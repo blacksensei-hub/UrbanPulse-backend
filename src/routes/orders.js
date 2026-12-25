@@ -14,7 +14,8 @@ import { deliveryDetails } from '../utils/deliveryDetails.js';
 import { sameMailbox } from '../utils/emailAddress.js';
 import { addOrderItem } from '../utils/orderItems.js';
 import { openOrder, rememberOrder } from '../utils/orderAccess.js';
-import { lookupLimiter } from '../utils/rateLimiter.js';
+import { attemptId, newAttempt, placedBefore } from '../utils/orderAttempt.js';
+import { attemptLimiter, lookupLimiter } from '../utils/rateLimiter.js';
 import { orderToReplace, replaceOrder, unpaidOrder } from '../utils/replaceOrder.js';
 import { byStockOrder } from '../utils/stockOrder.js';
 
@@ -44,13 +45,33 @@ router.post('/preview', optionalAuth, asyncHandler(async (req, res) => {
   });
 }));
 
+// POST /api/orders/attempts  — for an order that's about to be placed, so that
+// pressing the button twice can't make two (utils/orderAttempt.js).
+router.post('/attempts', attemptLimiter, asyncHandler(async (_req, res) => {
+  res.status(201).json({ attempt_token: await newAttempt() });
+}));
+
+// Answers with the order that was placed with this `attempt_token`, if there is one.
+const answerWithPlaced = asyncHandler(async (req, res, next) => {
+  const order = await placedBefore({ query }, attemptId(req.body.attempt_token), req.user);
+  if (!order) return next();
+  rememberOrder(req, res, order);
+  res.json(order);
+});
+
+// POST /api/orders/attempts/result  — that order, or null, for a page that never
+// had the answer and was loaded again.
+router.post('/attempts/result', optionalAuth, answerWithPlaced, (_req, res) => res.json(null));
+
 // POST /api/orders  — create a pending order from current cart. `replaces` is
 // the id of the customer's last order if it wasn't paid: this one takes its
-// place (utils/replaceOrder.js).
+// place (utils/replaceOrder.js). If this order is there already, that's found
+// out before anything that could refuse it: the bag may be empty by now.
 router.post(
   '/',
   optionalAuth,
   ...rejectViewAsWrites,
+  answerWithPlaced,
   asyncHandler(async (req, res) => {
     const { coupon_code, shipping_method, payment_method: rawPM, apply_store_credit_ghs, apply_loyalty_points } = req.body;
     const payment_method = rawPM ?? 'paystack';
@@ -74,8 +95,13 @@ router.post(
 
     const replaced = await orderToReplace(req);
     const orderNumber = generateOrderNumber();
+    const attempt = attemptId(req.body.attempt_token);
 
     const order = await tx(async (c) => {
+      // Again, for two requests at the same moment. The second waits here.
+      const placed = await placedBefore(c, attempt, req.user);
+      if (placed) return placed;
+
       const items = await c.query(
         `SELECT ci.quantity, pv.id AS variant_id, pv.size, pv.color, pv.stock,
                 p.id AS product_id, p.name, p.images,
@@ -192,23 +218,27 @@ router.post(
       const { tax, credit: creditApplied, points: pointsRedeemed, total } = totals;
 
       const orderStatus = payment_method === 'cod' ? 'awaiting_confirmation' : 'pending';
-      const baseCols = [req.user?.id ?? null, email,
-         orderNumber, subtotal, shipping, tax, total, shipping_address,
-         payment_method, orderStatus];
-      // The bundle columns are only written when a bundle applied, so an
-      // order never depends on them while bundles are unused.
-      const o = bundle.discount > 0
-        ? await c.query(
-          `INSERT INTO orders
-             (user_id, email, order_number, subtotal, shipping_cost, tax, total, shipping_address, payment_method, status,
-              bundle_discount_ghs, bundle_note)
-           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) RETURNING *`,
-          [...baseCols, bundle.discount, bundle.note])
-        : await c.query(
-          `INSERT INTO orders
-             (user_id, email, order_number, subtotal, shipping_cost, tax, total, shipping_address, payment_method, status)
-           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING *`,
-          baseCols);
+      const columns = {
+        ...(attempt && { id: attempt }), // otherwise the table gives it one
+        user_id: req.user?.id ?? null,
+        email,
+        order_number: orderNumber,
+        subtotal,
+        shipping_cost: shipping,
+        tax,
+        total,
+        shipping_address,
+        payment_method,
+        status: orderStatus,
+        // The bundle columns are only written when a bundle applied, so an
+        // order never depends on them while bundles are unused.
+        ...(bundle.discount > 0 && { bundle_discount_ghs: bundle.discount, bundle_note: bundle.note }),
+      };
+      const names = Object.keys(columns);
+      const o = await c.query(
+        `INSERT INTO orders (${names.join(', ')}) VALUES (${names.map((_, i) => `$${i + 1}`).join(', ')}) RETURNING *`,
+        Object.values(columns)
+      );
       const orderId = o.rows[0].id;
 
       for (const it of items.rows.sort(byStockOrder)) await addOrderItem(c, orderId, it);
@@ -273,7 +303,7 @@ router.post(
     const response = order.payment_method === 'cod'
       ? { ...order, awaiting_confirmation: true }
       : order;
-    res.status(201).json(response);
+    res.status(order.already_placed ? 200 : 201).json(response);
   })
 );
 

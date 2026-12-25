@@ -64,6 +64,16 @@ export const dropLimiter = rateLimit({
   message: { error: 'Too many sign-ups from your connection. Try again in a few minutes.' },
 });
 
+// Order ids for orders about to be placed: each is used up, whether or not the
+// order follows. Above this, orders are placed without one (utils/orderAttempt.js).
+export const attemptLimiter = rateLimit({
+  windowMs: 10 * 60 * 1000,
+  max: 100,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: 'Too many requests from your connection. Try again in a few minutes.' },
+});
+
 // Anonymous page-view counts. Above this they aren't counted, and nobody notices.
 export const statsLimiter = rateLimit({
   windowMs: 60 * 1000,
