@@ -8,15 +8,17 @@ import { sameMailbox, startOf, startsLike } from './emailAddress.js';
 /**
  * Looks a code up and works out its discount, or throws a badRequest saying why
  * it can't be used. `queryFn` is anything with a query method: a transaction's
- * client, or the pool.
+ * client, or the pool. If the order would replace one that still has the code
+ * (`replaced`), that use doesn't count.
  */
-export async function resolveCoupon(queryFn, coupon_code, { subtotal, shipping, userId, email }) {
+export async function resolveCoupon(queryFn, coupon_code, { subtotal, shipping, userId, email, replaced = null }) {
   const cp = await queryFn.query(
-    `SELECT id, type, value, min_order_amount, usage_limit, used_count,
+    `SELECT id, type, value, min_order_amount, usage_limit,
+            used_count - (SELECT COUNT(*)::int FROM order_coupons WHERE coupon_id = coupons.id AND order_id = $2) AS used_count,
             valid_from, valid_until, is_active, first_order_only,
             starts_at, buy_x, get_y
      FROM coupons WHERE UPPER(code) = UPPER($1)`,
-    [coupon_code]
+    [coupon_code, replaced?.id ?? null]
   );
   const cpRow = cp.rows[0];
   if (!cpRow)                throw badRequest('Invalid coupon code');

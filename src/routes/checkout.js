@@ -47,13 +47,7 @@ router.post(
       mobile_money: ['mobile_money'],
       card:         ['card', 'bank'],
     };
-    const data = await startPayment(order, CHANNELS[payment_method]);
-
-    // The payment journey has genuinely started — NOW it's safe to clear the
-    // cart (order creation deliberately no longer does this for Paystack, so a
-    // failed init leaves the cart intact for a clean retry). No-op on retries.
-    const cartId = await resolveCartId(req);
-    if (cartId) await query('DELETE FROM cart_items WHERE cart_id = $1', [cartId]);
+    const data = await startPayment(order, CHANNELS[payment_method], await resolveCartId(req));
 
     // Frontend expects { url } — keep the field name stable.
     res.json({ url: data.authorization_url, reference: data.reference, access_code: data.access_code });

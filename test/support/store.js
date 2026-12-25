@@ -2,8 +2,9 @@
 //
 // The store as an admin works on it, for a test file: the real routes on a
 // throwaway database, with stand-ins for what's outside it. Paystack makes
-// payment links (or refuses to) and accepts refunds, and the mail server and
-// the SMS service keep what they were asked to send.
+// payment links (or refuses to), says how a payment stands (unless it's down)
+// and accepts refunds, and the mail server and the SMS service keep what they
+// were asked to send.
 
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
@@ -42,7 +43,7 @@ export async function openStore(name) {
     FRONTEND_URL: 'http://localhost:5173',
   });
 
-  const paystack = { links: [], refuseLink: null, charges: new Map() };
+  const paystack = { links: [], refuseLink: null, charges: new Map(), down: false, refunds: [] };
   const sms = { sent: [] };
   const realFetch = globalThis.fetch;
   globalThis.fetch = async (url, options = {}) => {
@@ -55,6 +56,7 @@ export async function openStore(name) {
     }
     // Pages nobody has paid on (see payOnPaystack) are "abandoned".
     if (u.startsWith('https://api.paystack.co/transaction/verify/')) {
+      if (paystack.down) return Response.json({ status: false, message: 'Service unavailable' }, { status: 503 });
       const reference = decodeURIComponent(u.split('/').pop());
       return Response.json({ status: true, data: paystack.charges.get(reference) ?? { status: 'abandoned', reference } });
     }
@@ -63,7 +65,11 @@ export async function openStore(name) {
       sms.sent.push({ to: recipients[0], message });
       return Response.json({ status: 'success' });
     }
-    if (u === 'https://api.paystack.co/refund') return Response.json({ status: true, data: { status: 'pending' } });
+    if (u === 'https://api.paystack.co/refund') {
+      const { transaction, amount } = JSON.parse(options.body);
+      paystack.refunds.push({ transaction, amount });
+      return Response.json({ status: true, data: { status: 'pending' } });
+    }
     if (new URL(u).hostname !== '127.0.0.1') throw new Error(`Unexpected outside call: ${u}`);
     return realFetch(url, options);
   };
@@ -188,9 +194,11 @@ export async function openStore(name) {
   // `charge` says otherwise. Paystack knows; the store hasn't heard yet.
   async function payOnPaystack(order, charge = {}) {
     const { paystack_reference: latest } = await orderRow(order.id);
+    const reference = charge.reference ?? latest ?? order.order_number;
+    const link = paystack.links.find((l) => l.reference === reference);
     const paid = {
-      reference: latest ?? order.order_number, status: 'success', currency: 'GHS', amount: Math.round(Number(order.total) * 100),
-      paid_at: new Date().toISOString(), metadata: { order_id: order.id }, ...charge,
+      reference, status: 'success', currency: 'GHS', amount: Math.round(Number(order.total) * 100),
+      paid_at: new Date().toISOString(), metadata: link?.metadata ?? { order_id: order.id }, ...charge,
     };
     paystack.charges.set(paid.reference, paid);
     return paid;
@@ -240,7 +248,7 @@ export async function openStore(name) {
     async fresh(settings = {}) {
       mail.reset();
       sms.sent.length = 0;
-      Object.assign(paystack, { links: [], refuseLink: null, charges: new Map() });
+      Object.assign(paystack, { links: [], refuseLink: null, charges: new Map(), down: false, refunds: [] });
       for (const ip of ['127.0.0.1', '::ffff:127.0.0.1']) await adminLimiter.resetKey(ip);
       await db.query('DELETE FROM site_settings');
       for (const [key, value] of Object.entries({ tax_rate_percent: 12.5, shipping_standard_ghs: 30, free_shipping_threshold_ghs: 1000, ...settings })) {

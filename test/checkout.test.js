@@ -410,7 +410,7 @@ describe('stock', { skip }, () => {
 
 // ── Starting a payment ───────────────────────────────────────────────
 describe('starting a Paystack payment', { skip }, () => {
-  test('charges the order total in pesewas, under the order number, and empties the cart', async () => {
+  test('charges the order total in pesewas, under the order number, and keeps the cart until it is paid', async () => {
     const { variantId } = await product({ price: 200 });
     const { body: order, owner, cookie } = await placeOrder({ lines: [{ variantId }] });
     const { status, body } = await startPayment(order.id, { 'x-session-id': owner.session, cookie });
@@ -419,8 +419,8 @@ describe('starting a Paystack payment', { skip }, () => {
     assert.equal(paystack.initialized[0].currency, 'GHS');
     assert.equal(body.reference, order.order_number);
     const { rows } = await db.query(
-      'SELECT count(*)::int AS n FROM cart_items ci JOIN carts c ON c.id = ci.cart_id WHERE c.session_id = $1', [owner.session]);
-    assert.equal(rows[0].n, 0);
+      'SELECT ci.cart_id FROM cart_items ci JOIN carts c ON c.id = ci.cart_id WHERE c.session_id = $1', [owner.session]);
+    assert.deepEqual(rows, [{ cart_id: paystack.initialized[0].metadata.cart_id }]);
   });
 
   test('a paid order cannot start another payment', async () => {
@@ -487,7 +487,9 @@ describe('the Paystack webhook', { skip }, () => {
     const { body: second } = await startPayment(order.id, { cookie });
     assert.notEqual(second.reference, first);
     await webhook(chargeSuccess({ reference: first, amountGhs: money(order.total), orderId: order.id }));
-    assert.equal((await orderRow(order.id)).payment_status, 'paid');
+    // Under the first reference: that's the one to refund.
+    const { payment_status, paystack_reference } = await orderRow(order.id);
+    assert.deepEqual([payment_status, paystack_reference], ['paid', first]);
   });
 });
 

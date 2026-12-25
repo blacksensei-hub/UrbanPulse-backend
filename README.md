@@ -102,6 +102,8 @@ Placing an order takes its stock, store credit, points and coupon use straight a
 - **As people shop.** Before answering a request about products, the bag, orders or the wishlist, the API releases any overdue orders, looking at most every 2 minutes (`src/middleware/releaseOverdue.js`). An abandoned order can't keep an item sold out, whatever happens to the timer below.
 - **Paystack is asked first.** An order that was paid after all is confirmed instead, and one Paystack says is still being paid gets up to a day. If Paystack can't be reached, the order keeps its stock until it can.
 - **A payment that arrives late** brings the order back if its stock is still there. If not, it's refunded.
+- **Ordering again before paying** puts the new order in the unpaid one's place (`src/utils/replaceOrder.js`), for customers whose payment page didn't open, or who came back from it to change something. The checkout names the last order in `replaces`. The stock, credit, points and code it held go to the new order, all in one step, so nobody waits behind their own order. Paystack is asked first here too: if the last order was paid after all, no other is placed. If it's still being paid, the customer is told, and can go on anyway: a payment for a replaced order is refunded.
+- **The bag keeps what was ordered until it's paid,** and Cancel on Paystack's page leads back to the checkout.
 - **People waiting for a size** that comes free this way are told, by email or SMS, just as when an admin restocks it (`src/utils/stockAlerts.js`). The shopper's request doesn't wait for that. A message that can't be sent is tried again after the next change, at the latest by the daily job.
 
 Vercel also runs three jobs once a day (`vercel.json`). Times are in UTC, which is Ghana time, and on Vercel's free plan a job starts at any minute within its hour.
@@ -212,6 +214,7 @@ npm test           # pricing checks, then the tests in test/
 
 The tests go through the real routes. Among them:
 - `checkout.test.js`: order totals, coupons, store credit, stock (including two customers buying the last unit at once), and the Paystack payment that marks an order paid
+- `order-again.test.js`: ordering again before the last order is paid: what the new order takes over, a payment that was already on its way, and what stays in the bag
 - `delivery-details.test.js`: what checkout has to know before it takes an order, and what the address book keeps of it
 - `sign-in.test.js`: signing in with a password or Google, with and without two-factor sign-in, finding an account however its email address is written, how many wrong tries there are, what counts as being signed in, and what it takes to change how an account signs in or to delete it
 - `bag.test.js`: whose bag it is after a pause, when a sign-in has ended, and when a guest signs in

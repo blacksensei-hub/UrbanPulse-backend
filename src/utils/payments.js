@@ -9,7 +9,8 @@
 // A payment can arrive after its order was cancelled: the expiry job
 // (jobs/orderExpiry.js) releases orders left unpaid for 2 hours. Such an
 // order is reinstated if its stock and store credit are still there, and
-// otherwise the payment is refunded through Paystack.
+// otherwise the payment is refunded through Paystack. It's also refunded if
+// the customer ordered something else instead (replaceOrder.js).
 
 import { tx, query } from '../db/index.js';
 import { sendEmail, emailTemplates } from './email.js';
@@ -18,15 +19,18 @@ import { logger } from './logger.js';
 import { checkAndQualifyReferral } from './referral.js';
 import { awardPointsForOrder } from './loyalty.js';
 import { getSettings } from './settingsCache.js';
-import { initializeTransaction, refundTransaction } from './paystackHelper.js';
+import { initializeTransaction, refundTransaction, verifyTransaction } from './paystackHelper.js';
 import { badRequest } from './helpers.js';
 import { reinstateExpiredOrder } from './refunds.js';
 
 /**
  * Opens a Paystack payment page for an order and saves its reference on it.
  * Returns Paystack's data; `authorization_url` is where the customer pays.
+ * For an order from the checkout, `cartId` is the bag it's from. "Cancel" on the
+ * payment page leads back to the checkout, and the bag keeps what was ordered
+ * until it's paid.
  */
-export async function startPayment(order, channels = ['mobile_money', 'card', 'bank']) {
+export async function startPayment(order, channels = ['mobile_money', 'card', 'bank'], cartId = null) {
   // First init uses the order_number as the Paystack reference (easy manual
   // correlation). Retries after a prior successful init need a fresh suffixed
   // reference — Paystack rejects re-initializing a reference it has seen.
@@ -49,6 +53,7 @@ export async function startPayment(order, channels = ['mobile_money', 'card', 'b
     metadata: {
       order_id: order.id,
       order_number: order.order_number,
+      ...(cartId && { cart_id: cartId, cancel_action: `${frontend}/checkout` }),
       custom_fields: [
         { display_name: 'Order Number', variable_name: 'order_number', value: order.order_number },
       ],
@@ -61,6 +66,24 @@ export async function startPayment(order, channels = ['mobile_money', 'card', 'b
     [reference, order.id]
   );
   return data;
+}
+
+const STILL_PAYING = new Set(['ongoing', 'pending', 'processing', 'queued']);
+
+/**
+ * Asks Paystack how the payment with this reference stands: 'paid' (with its
+ * `charge`, for confirmPayment), 'paying', 'unpaid', or 'unknown' if Paystack
+ * can't be asked.
+ */
+export async function askPaystack(reference, timeoutMs) {
+  try {
+    const charge = await verifyTransaction(reference, { timeoutMs });
+    if (charge.status === 'success') return { state: 'paid', charge };
+    return { state: STILL_PAYING.has(charge.status) ? 'paying' : 'unpaid' };
+  } catch (err) {
+    // Not found: its payment page was never used.
+    return { state: /not found/i.test(err.message) ? 'unpaid' : 'unknown' };
+  }
 }
 
 /** True when a charge pays the order in full, in cedis (amounts in pesewas). */
@@ -133,10 +156,12 @@ export async function confirmPayment(reference, charge) {
       }
       note = 'Paid after the order expired; its stock was still there, so it was reinstated';
     }
+    // With the reference that was paid, which a refund needs: a newer payment
+    // page may have been opened since.
     const { rows } = await c.query(
-      `UPDATE orders SET payment_status = 'paid', status = 'processing'
+      `UPDATE orders SET payment_status = 'paid', status = 'processing', paystack_reference = $2
         WHERE id = $1 AND payment_status <> 'paid' RETURNING *`,
-      [found.id]
+      [found.id, reference]
     );
     const ord = rows[0];
     if (!ord) return null;
@@ -149,6 +174,14 @@ export async function confirmPayment(reference, charge) {
       [ord.id, 'processing', null]
     );
     await awardPointsForOrder(c, ord);
+    // What was paid for leaves the bag. Anything added to it since stays.
+    const cartId = Number(charge.metadata?.cart_id);
+    if (Number.isInteger(cartId)) {
+      await c.query(
+        'DELETE FROM cart_items WHERE cart_id = $1 AND variant_id IN (SELECT variant_id FROM order_items WHERE order_id = $2)',
+        [cartId, ord.id]
+      );
+    }
     return ord;
   });
   if (toRefund) await refundPayment(toRefund, reference, Number(charge.amount) / 100);
@@ -198,7 +231,7 @@ export async function refundPayment(order, reference, amount, { adminId = null }
       'INSERT INTO order_status_history (order_id, status, note) VALUES ($1, $2, $3)',
       [order.id, 'refunded', adminId
         ? 'Refunded through Paystack'
-        : 'Paid after the order was cancelled, with its stock gone; refunded through Paystack']
+        : 'Paid after the order was cancelled; refunded through Paystack']
     );
     await c.query(
       'INSERT INTO order_edits (order_id, field, before_value, after_value, reason, admin_id) VALUES ($1, $2, $3, $4, $5, $6)',

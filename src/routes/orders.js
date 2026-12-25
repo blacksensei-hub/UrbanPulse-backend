@@ -14,6 +14,7 @@ import { sameMailbox } from '../utils/emailAddress.js';
 import { addOrderItem } from '../utils/orderItems.js';
 import { openOrder, rememberOrder } from '../utils/orderAccess.js';
 import { lookupLimiter } from '../utils/rateLimiter.js';
+import { orderToReplace, replaceOrder, unpaidOrder } from '../utils/replaceOrder.js';
 import { byStockOrder } from '../utils/stockOrder.js';
 
 const featureDisabled = () => Object.assign(new Error('This feature is currently disabled'), { status: 503 });
@@ -21,7 +22,8 @@ const featureDisabled = () => Object.assign(new Error('This feature is currently
 const router = express.Router();
 router.use(releaseOverdueOrders);
 
-// POST /api/orders/preview  — validate coupon without creating an order
+// POST /api/orders/preview  — validate coupon without creating an order.
+// `replaces` is as below.
 router.post('/preview', optionalAuth, asyncHandler(async (req, res) => {
   const { coupon_code, subtotal: rawSubtotal, shipping_method, region } = req.body;
   if (!coupon_code || rawSubtotal == null) throw badRequest('coupon_code and subtotal required');
@@ -30,7 +32,7 @@ router.post('/preview', optionalAuth, asyncHandler(async (req, res) => {
   const result = await resolveCoupon(
     { query: (sql, p) => query(sql, p) },
     coupon_code,
-    { subtotal, shipping, userId: req.user?.id ?? null, email: req.user?.email ?? null }
+    { subtotal, shipping, userId: req.user?.id ?? null, email: req.user?.email ?? null, replaced: await unpaidOrder(req) }
   );
   res.json({
     valid: true,
@@ -41,7 +43,9 @@ router.post('/preview', optionalAuth, asyncHandler(async (req, res) => {
   });
 }));
 
-// POST /api/orders  — create a pending order from current cart
+// POST /api/orders  — create a pending order from current cart. `replaces` is
+// the id of the customer's last order if it wasn't paid: this one takes its
+// place (utils/replaceOrder.js).
 router.post(
   '/',
   optionalAuth,
@@ -67,6 +71,9 @@ router.post(
     if (!cart) throw badRequest('Cart is empty');
     const cart_id = cart.id;
 
+    const replaced = await orderToReplace(req);
+    const orderNumber = generateOrderNumber();
+
     const order = await tx(async (c) => {
       const items = await c.query(
         `SELECT ci.quantity, pv.id AS variant_id, pv.size, pv.color, pv.stock,
@@ -80,6 +87,56 @@ router.post(
         [cart_id]
       );
       if (!items.rows.length) throw badRequest('Cart is empty');
+
+      // Auto-save this shipping address to the customer's address book, deduped on
+      // line1+city+phone so re-using the same address across orders doesn't pile up
+      // duplicate rows. A saved one without a phone number or region gets this
+      // order's, or checkout would ask for them again every time. Guest checkouts
+      // (no req.user) have no address book to write to.
+      // This is a side effect of order creation, not part of it — wrapped in its own
+      // SAVEPOINT so a failure here (e.g. the addresses table missing) can be rolled back
+      // in isolation and logged without poisoning the surrounding order transaction. A
+      // plain try/catch would NOT be enough: once a statement inside a Postgres transaction
+      // errors, every later statement on that same connection fails too ("current
+      // transaction is aborted") until a ROLLBACK — a SAVEPOINT is the only way to recover
+      // and let order creation continue normally after this fails.
+      // It comes before anything that takes stock, so one customer's orders from two tabs
+      // can't end up waiting for each other.
+      if (req.user) {
+        await c.query('SAVEPOINT address_save');
+        try {
+          const { rowCount: known } = await c.query(
+            `UPDATE addresses
+                SET phone = $4::text, state = COALESCE(NULLIF(state, ''), $5), updated_at = NOW()
+              WHERE id = (SELECT id FROM addresses
+                           WHERE user_id = $1 AND lower(trim(line1)) = lower($2) AND lower(trim(city)) = lower($3)
+                             AND COALESCE(phone, '') IN ($4::text, '')
+                           ORDER BY COALESCE(phone, '') = '', id
+                           LIMIT 1)`,
+            [req.user.id, shipping_address.line1, shipping_address.city, shipping_address.phone, shipping_address.state]
+          );
+          if (!known) {
+            const { rows: [{ count }] } = await c.query(
+              'SELECT COUNT(*)::int AS count FROM addresses WHERE user_id = $1',
+              [req.user.id]
+            );
+            await c.query(
+              `INSERT INTO addresses (user_id, label, name, line1, line2, city, state, zip, country, phone, is_default)
+               VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`,
+              [req.user.id, shipping_address.label ?? 'Home', shipping_address.name, shipping_address.line1,
+               shipping_address.line2 ?? null, shipping_address.city,
+               shipping_address.state, shipping_address.zip ?? null,
+               shipping_address.country ?? 'Ghana', shipping_address.phone, count === 0]
+            );
+          }
+        } catch (err) {
+          await c.query('ROLLBACK TO SAVEPOINT address_save');
+          logger.error('Address-book save failed (order still proceeds)', { userId: req.user.id, err: err.message });
+        }
+      }
+
+      // Before the prices, so what the last order took can go to this one.
+      if (replaced) await replaceOrder(c, replaced, { by: orderNumber, items: items.rows });
 
       const subtotal = items.rows.reduce((s, it) => s + Number(it.price) * it.quantity, 0);
       const cfg = await getSettings(c);
@@ -147,7 +204,6 @@ router.post(
         redeemRateGhs: cfg.loyalty_redeem_rate_ghs ?? 0.1,
       });
       const { tax, credit: creditApplied, points: pointsRedeemed, total } = totals;
-      const orderNumber = generateOrderNumber();
 
       const orderStatus = payment_method === 'cod' ? 'awaiting_confirmation' : 'pending';
       const baseCols = [req.user?.id ?? null, email,
@@ -168,51 +224,6 @@ router.post(
            VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING *`,
           baseCols);
       const orderId = o.rows[0].id;
-
-      // Auto-save this shipping address to the customer's address book, deduped on
-      // line1+city+phone so re-using the same address across orders doesn't pile up
-      // duplicate rows. A saved one without a phone number or region gets this
-      // order's, or checkout would ask for them again every time. Guest checkouts
-      // (no req.user) have no address book to write to.
-      // This is a side effect of order creation, not part of it — wrapped in its own
-      // SAVEPOINT so a failure here (e.g. the addresses table missing) can be rolled back
-      // in isolation and logged without poisoning the surrounding order transaction. A
-      // plain try/catch would NOT be enough: once a statement inside a Postgres transaction
-      // errors, every later statement on that same connection fails too ("current
-      // transaction is aborted") until a ROLLBACK — a SAVEPOINT is the only way to recover
-      // and let order creation continue normally after this fails.
-      if (req.user) {
-        await c.query('SAVEPOINT address_save');
-        try {
-          const { rowCount: known } = await c.query(
-            `UPDATE addresses
-                SET phone = $4::text, state = COALESCE(NULLIF(state, ''), $5), updated_at = NOW()
-              WHERE id = (SELECT id FROM addresses
-                           WHERE user_id = $1 AND lower(trim(line1)) = lower($2) AND lower(trim(city)) = lower($3)
-                             AND COALESCE(phone, '') IN ($4::text, '')
-                           ORDER BY COALESCE(phone, '') = '', id
-                           LIMIT 1)`,
-            [req.user.id, shipping_address.line1, shipping_address.city, shipping_address.phone, shipping_address.state]
-          );
-          if (!known) {
-            const { rows: [{ count }] } = await c.query(
-              'SELECT COUNT(*)::int AS count FROM addresses WHERE user_id = $1',
-              [req.user.id]
-            );
-            await c.query(
-              `INSERT INTO addresses (user_id, label, name, line1, line2, city, state, zip, country, phone, is_default)
-               VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`,
-              [req.user.id, shipping_address.label ?? 'Home', shipping_address.name, shipping_address.line1,
-               shipping_address.line2 ?? null, shipping_address.city,
-               shipping_address.state, shipping_address.zip ?? null,
-               shipping_address.country ?? 'Ghana', shipping_address.phone, count === 0]
-            );
-          }
-        } catch (err) {
-          await c.query('ROLLBACK TO SAVEPOINT address_save');
-          logger.error('Address-book save failed (order still proceeds)', { userId: req.user.id, err: err.message });
-        }
-      }
 
       for (const it of items.rows.sort(byStockOrder)) await addOrderItem(c, orderId, it);
 
@@ -260,10 +271,9 @@ router.post(
       }
 
       // Clear the cart so users don't reorder by accident — but only for COD,
-      // where order creation IS the commitment. For Paystack orders the cart
-      // survives until the checkout session is successfully created (see
-      // checkout.js), so a payment-init failure never strands the customer
-      // with a placed order and an empty cart.
+      // where order creation IS the commitment. A Paystack order's things stay
+      // in the cart until it's paid (confirmPayment in utils/payments.js), so a
+      // customer who comes back from the payment page still has them.
       if (payment_method === 'cod') {
         await c.query('DELETE FROM cart_items WHERE cart_id = $1', [cart_id]);
       }
@@ -432,9 +442,17 @@ router.get('/:id', optionalAuth, asyncHandler(async (req, res) => {
   const cfg = await getSettings();
   const redeemRate = Number(cfg.loyalty_redeem_rate_ghs ?? 0.1);
 
+  // Nor this. The checkout counts it as the customer's again while an order isn't paid.
+  const { rows: [credit] } = await query(
+    `SELECT COALESCE(-SUM(amount_ghs), 0)::float AS used FROM store_credit_ledger
+      WHERE related_id = $1 AND reason IN ('spent_on_order', 'order_cancelled')`,
+    [order.id]
+  );
+
   res.json({
     ...order,
     items: items.rows,
+    store_credit_used_ghs: credit.used,
     loyalty: {
       points_earned,
       points_redeemed,

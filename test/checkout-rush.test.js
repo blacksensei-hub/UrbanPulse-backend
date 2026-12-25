@@ -148,6 +148,10 @@ describe('things many people want', { skip }, () => {
       );
       return { request: () => store.admin('POST', `/returns/${id}/refund`, { refund_amount_ghs: 50, restock: true }), takes: 0 };
     },
+    'they had not paid for an order yet, and order again': async (things, user) => {
+      const { body: order } = await (await fillBag(things, { user, payment_method: 'paystack' }))();
+      return { request: await fillBag(things.toReversed(), { user, payment_method: 'paystack', replaces: order.id }), takes: 1 };
+    },
     'an admin places an order': async (things) => ({ request: () => store.admin('POST', '/orders/manual', typed(things)), takes: 1 }),
     'an admin adds them to an order': async (things) => {
       const order = await store.placeOrder({ variantId: (await store.product()).variantId });
@@ -172,6 +176,20 @@ describe('things many people want', { skip }, () => {
       });
     }
   }
+
+  test('two customers who hadn\'t paid yet each order what the other one had', async () => {
+    const [a, b, drop] = [await store.product(), await store.product(), await store.product({ preorder: { limit: 50 } })];
+    for (const [one, other] of [[a, b], [a, drop]]) {
+      const again = await Promise.all([[one, other], [other, one]].map(async ([had, wants]) => {
+        const user = await store.customer();
+        const { body: { id } } = await (await fillBag([had], { user, payment_method: 'paystack' }))();
+        return fillBag([wants], { user, replaces: id });
+      }));
+      const answers = await allAtOnce(...again);
+      assert.deepEqual(answers.map((answer) => answer.status), [201, 201], JSON.stringify(answers.map((answer) => answer.body.error)));
+    }
+    assert.deepEqual([await store.stockOf(a.variantId), await store.stockOf(b.variantId), await store.preorders(drop.productId)], [8, 9, 1]);
+  });
 
   // These get what a return or a refund gives back from stock, and an order gets
   // to them last, because they've gone on pre-order since.

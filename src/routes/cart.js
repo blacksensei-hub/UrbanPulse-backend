@@ -123,13 +123,16 @@ router.put(
       await query('DELETE FROM cart_items WHERE id = $1 AND cart_id = $2', [id, cart.id]);
     } else {
       const { rows } = await query(
-        `SELECT pv.stock FROM cart_items ci
+        `SELECT ci.quantity, pv.stock FROM cart_items ci
          JOIN product_variants pv ON pv.id = ci.variant_id
          WHERE ci.id = $1 AND ci.cart_id = $2`,
         [id, cart.id]
       );
       if (!rows[0]) throw notFound('That item is no longer in your cart.');
-      if (req.body.quantity > rows[0].stock) throw badRequest(`Only ${rows[0].stock} in stock`);
+      // Fewer is always fine, even if that's still more than there is: an order
+      // the customer hasn't paid yet may be holding the rest for them.
+      const { quantity, stock } = rows[0];
+      if (req.body.quantity > Math.max(stock, quantity)) throw badRequest(`Only ${stock} in stock`);
       await query('UPDATE cart_items SET quantity = $1 WHERE id = $2 AND cart_id = $3', [
         req.body.quantity, id, cart.id,
       ]);

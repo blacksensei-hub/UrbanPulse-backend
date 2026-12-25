@@ -12,14 +12,12 @@
 // order is left alone rather than guessed at. A payment that arrives after
 // the release is handled in utils/payments.js.
 import { query, tx } from '../db/index.js';
-import { verifyTransaction } from '../utils/paystackHelper.js';
-import { confirmPayment } from '../utils/payments.js';
+import { askPaystack, confirmPayment } from '../utils/payments.js';
 import { lockOrder, releaseUnpaidOrder, EXPIRED_NOTE } from '../utils/refunds.js';
 import { logger } from '../utils/logger.js';
 
 export const EXPIRY_MINUTES = 120;
 const PAID_OR_REFUNDED = ['paid', 'refunded', 'refunding'];
-const STILL_PAYING = new Set(['ongoing', 'pending', 'processing', 'queued']);
 // A mobile money prompt lasts 3 minutes, so a payment still "ongoing" a day
 // after the order isn't going to finish, and stops holding the stock. If it
 // somehow does, it's handled like any other payment that arrives late.
@@ -28,16 +26,6 @@ const STILL_PAYING_HOURS = 24;
 // database pool's 20 connections.
 export const AT_ONCE = 5;
 const LOCK_NOT_AVAILABLE = '55P03';
-
-// What Paystack says about a reference: its transaction, 'not-found' when the
-// payment page was never used, or null when Paystack couldn't be asked.
-async function paystackStatus(reference, timeoutMs) {
-  try {
-    return await verifyTransaction(reference, { timeoutMs });
-  } catch (err) {
-    return /not found/i.test(err.message) ? 'not-found' : null;
-  }
-}
 
 // Cancels the order and gives back what it took, unless a payment or an admin
 // got to it first. Checkouts come first too: if one is holding a row this
@@ -66,12 +54,12 @@ async function release(orderId) {
 // first, with no database lock held.
 async function settle({ id, paystack_reference: reference, given_up: givenUp }, paystackTimeoutMs) {
   if (reference) {
-    const charge = await paystackStatus(reference, paystackTimeoutMs);
-    if (charge === null) return 'unchecked';
-    if (charge.status === 'success') {
+    const { state, charge } = await askPaystack(reference, paystackTimeoutMs);
+    if (state === 'unknown') return 'unchecked';
+    if (state === 'paid') {
       return (await confirmPayment(reference, charge)) ? 'confirmed' : 'unchanged';
     }
-    if (STILL_PAYING.has(charge.status) && !givenUp) return 'stillPaying';
+    if (state === 'paying' && !givenUp) return 'stillPaying';
   }
   return release(id);
 }
