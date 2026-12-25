@@ -227,6 +227,7 @@ The tests go through the real routes. Among them:
 - `order-access.test.js`: who can open an order, get its receipt, pay for it or return it, and coming back from Paystack
 - `lost-answer.test.js`: pressing the button again, or loading the page again, after the connection dropped while an order was being placed
 - `request-limits.test.js`: how many customers can use the store from one internet address, and when a script is stopped
+- `returns.test.js`: asking to return things, never more of them than were bought
 - `order-expiry.test.js` and `money-back.test.js`: releasing unpaid orders, and refunds of every kind
 - `checkout-rush.test.js`: many people buying the same things at once, also while a refund, a return, a late payment, saving a product or importing a file changes the same stock
 - `admin-orders.test.js` and `admin-new-order.test.js`: every way an admin can change or place an order, what each gives back, and what the customer is told
