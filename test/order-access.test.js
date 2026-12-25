@@ -214,10 +214,20 @@ describe('coming back from Paystack', { skip }, () => {
     assert.equal(await thankYouPage(store.browser(), order, reference), 404);
   });
 
-  test('with the payment page opened twice, paying on the first still shows the order', async () => {
-    const { browser, order, reference } = await payingGuest();
-    const { body: second } = await browser.call('POST', '/api/checkout/session', { body: { order_id: order.id } });
-    assert.notEqual(second.reference, reference);
+  // Paystack tells the store first, and the money is on its way back by then.
+  for (const status of ['reversed', 'reversal pending']) {
+    test(`in another browser, they see it too when their payment is ${status}`, async () => {
+      const { order, reference } = await payingGuest();
+      await store.admin('PUT', `/orders/${order.id}/status`, { status: 'cancelled' });
+      await store.pay(order);
+      store.paystack.charges.get(reference).status = status;
+      assert.equal(await thankYouPage(store.browser(), order, reference), 'refunded');
+    });
+  }
+
+  test('paying on the first of two payment pages, which older orders could have, still shows the order', async () => {
+    const { order, reference } = await payingGuest();
+    await store.db.query('UPDATE orders SET paystack_reference = $1 WHERE id = $2', [`${reference}-Rlz3k9q`, order.id]);
     await store.payOnPaystack(order, { reference });
     assert.equal(await thankYouPage(store.browser(), order, reference), 'paid');
   });

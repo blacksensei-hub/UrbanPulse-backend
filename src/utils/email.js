@@ -563,17 +563,19 @@ export const emailTemplates = {
     };
   },
 
-  refunded: (o) => {
+  // `why` is for a refund the customer didn't ask for.
+  refunded: (o, why) => {
     const bodyHtml = `
       ${eyebrow('Refund processed')}
       ${h1('Your refund has been processed.')}
       <p style="margin:0 0 4px;font-family:${MONO};font-size:13px;color:${COLOR.muted};">${escapeHtml(o.order_number)}</p>
+      ${why ? `<p style="margin:16px 0 0;font-size:15px;line-height:1.6;">${escapeHtml(why)}</p>` : ''}
       <p style="margin:16px 0 0;font-size:15px;line-height:1.6;"><strong>${formatGHS(o.total)}</strong> will be returned to your original payment method within 5–10 business days.</p>
     `;
     return {
       subject: `Refund processed for order ${o.order_number}`,
       html: renderLayout({ preheader: `${formatGHS(o.total)} refund processed for order ${o.order_number}`, bodyHtml }),
-      text: `Your refund for order ${o.order_number} has been processed. ${formatGHS(o.total)} will be returned within 5–10 business days.${renderTextFooter()}`,
+      text: `Your refund for order ${o.order_number} has been processed.${why ? ` ${why}` : ''} ${formatGHS(o.total)} will be returned within 5–10 business days.${renderTextFooter()}`,
     };
   },
 

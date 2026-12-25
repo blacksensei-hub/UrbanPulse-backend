@@ -32,8 +32,7 @@ router.post('/paystack', async (req, res) => {
   // non-2xx, which wouldn't fix a code bug anyway) — but only after doing the work, or
   // after logging loudly why it failed.
   try {
-    // Marks the order paid only for a full payment in cedis, matched to the
-    // order even if its payment page was opened twice (utils/payments.js).
+    // Marks the order paid only for a full payment in cedis (utils/payments.js).
     if (event?.event === 'charge.success' && event?.data?.reference) {
       await confirmPayment(event.data.reference, event.data);
     }

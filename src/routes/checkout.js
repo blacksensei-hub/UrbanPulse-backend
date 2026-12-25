@@ -34,8 +34,8 @@ router.post(
     if (!errors.isEmpty()) throw badRequest('Validation', errors.array());
 
     const { order_id, payment_method } = req.body;
-    // Only the buyer pays from here, since starting a payment gives the order a
-    // new reference. (An admin emails the customer a payment link instead.)
+    // Only the buyer pays from here, since an order's payment page opens once.
+    // (An admin emails the customer a payment link instead.)
     const order = await openOrder(req, order_id, { buyerOnly: true });
     if (order.payment_method === 'cod') throw badRequest('COD orders do not need a Paystack session');
     if (order.payment_status === 'paid') throw badRequest('Already paid');
@@ -61,14 +61,13 @@ router.post(
 router.get('/verify/:reference', asyncHandler(async (req, res) => {
   const { reference } = req.params;
   const data = await verifyTransaction(reference);
-  if (data?.status === 'success') {
-    await confirmPayment(reference, data);
-    // The thank-you page opens in whichever browser Paystack sends the customer
-    // back to. That may not be the one they ordered in, and an order an admin
-    // placed for them wasn't ordered in a browser of theirs at all.
-    const order = await orderJustPaid(reference, data);
-    if (order) rememberOrder(req, res, order);
-  }
+  if (data?.status === 'success') await confirmPayment(reference, data);
+  // The thank-you page opens in whichever browser Paystack sends the customer
+  // back to. That may not be the one they ordered in, and an order an admin
+  // placed for them wasn't ordered in a browser of theirs at all. They see it
+  // even if the webhook came first and the payment has been sent back.
+  const order = await orderJustPaid(reference, data);
+  if (order) rememberOrder(req, res, order);
   res.json({ status: data?.status, reference: data?.reference });
 }));
 

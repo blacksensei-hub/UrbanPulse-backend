@@ -106,6 +106,19 @@ export async function returnPointsRedeemed(client, order) {
 // releases it; a payment that arrives afterwards looks for it.
 export const EXPIRED_NOTE = 'Not paid within 2 hours: stock, store credit and coupon released';
 
+// How the note starts when the customer ordered again instead (replaceOrder.js).
+// The newer order's number follows.
+export const REPLACED_NOTE = 'Replaced by order';
+
+// Why an order was last cancelled, as its history says.
+export async function lastCancelNote(client, orderId) {
+  const { rows: [last] } = await client.query(
+    `SELECT note FROM order_status_history WHERE order_id = $1 AND status = 'cancelled' ORDER BY id DESC LIMIT 1`,
+    [orderId]
+  );
+  return last?.note;
+}
+
 // Gives back what placing an unpaid order took: its stock, any pre-order
 // places, the store credit and loyalty points spent, and the coupon use. The
 // caller has the order locked and has just moved it to cancelled, so this
@@ -142,11 +155,7 @@ class CannotReinstate extends Error {}
 // cancelled for another reason (an admin's cancellation is never undone by a
 // payment). The caller has the order locked.
 export async function reinstateExpiredOrder(client, order) {
-  const { rows: [last] } = await client.query(
-    `SELECT note FROM order_status_history WHERE order_id = $1 AND status = 'cancelled' ORDER BY id DESC LIMIT 1`,
-    [order.id]
-  );
-  if (last?.note !== EXPIRED_NOTE) return false;
+  if (await lastCancelNote(client, order.id) !== EXPIRED_NOTE) return false;
 
   await client.query('SAVEPOINT reinstate');
   try {

@@ -2,8 +2,8 @@
 //
 // A customer who hasn't paid yet and orders again: the payment page didn't
 // open, or they came back from it to change something. The new order takes the
-// place of the last one, and what that one held goes to it. Also their bag,
-// which stays as it is until they've paid.
+// place of the last one, and what that one held goes to it. Also what happens
+// to a second payment, and their bag, which stays as it is until they've paid.
 
 import { after, before, beforeEach, describe, test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -245,6 +245,60 @@ describe('ordering again when the last payment', { skip }, () => {
     assert.deepEqual([await standing(first), await standing(second)], [['cancelled', 'refunded'], ['awaiting_confirmation', 'unpaid']]);
     assert.deepEqual((await store.history(first.id)).at(-1), { status: 'refunded', note: 'Paid after the order was cancelled; refunded through Paystack' });
     assert.equal(await inStock(), 9);
+  });
+});
+
+describe('paying twice', { skip }, () => {
+  const refundEmails = async ({ id, order_number: number }) => store.mail.to((await store.orderRow(id)).email)
+    .filter(({ subject }) => subject === `Refund processed for order ${number}`).map(({ body }) => body);
+
+  for (const [which, inOrder] of Object.entries({ 'the first one last': (a, b) => [b, a], 'the first one first': (a, b) => [a, b] })) {
+    test(`in two tabs, ${which}: the last order is paid, and the other payment goes back`, async () => {
+      const tee = await store.product();
+      const buyer = await shopper([tee]);
+      const first = await buyer.order();
+      await buyer.openPaymentPage(first);
+      const last = await buyer.order({ replaces: first.id });
+      await buyer.openPaymentPage(last);
+      for (const order of inOrder(first, last)) await store.pay(order);
+
+      assert.deepEqual([await standing(first), await standing(last)], [['cancelled', 'refunded'], ['processing', 'paid']]);
+      assert.deepEqual(store.paystack.refunds, [{ transaction: first.order_number, amount: Math.round(Number(first.total) * 100) }]);
+      assert.equal(await store.stockOf(tee.variantId), 9);
+      const [email, ...more] = await refundEmails(first);
+      assert.match(email, /You placed a newer order instead of this one, so we've sent this payment back\. The newer order is paid for separately\./);
+      assert.deepEqual([more, await refundEmails(last)], [[], []]);
+    });
+  }
+
+  test("for one order isn't possible: it has one payment page", async () => {
+    const buyer = await shopper([await store.product()]);
+    const order = await buyer.order();
+    const reference = await buyer.openPaymentPage(order);
+    const { status, body } = await buyer.call('POST', '/api/checkout/session', { order_id: order.id });
+    assert.deepEqual([status, body.error], [400, "This order's payment page has already been opened. Please place it again."]);
+    assert.deepEqual(store.paystack.links.map((link) => link.reference), [reference]);
+    assert.equal((await store.orderRow(order.id)).paystack_reference, reference);
+  });
+
+  test('nor when two tabs open that page at the same moment', async () => {
+    const buyer = await shopper([await store.product()]);
+    const order = await buyer.order();
+    const answers = await Promise.all([1, 2].map(() => buyer.call('POST', '/api/checkout/session', { order_id: order.id })));
+    assert.equal(answers.filter(({ status }) => status === 200).length, 1);
+    assert.deepEqual(store.paystack.links.map((link) => link.reference), [order.order_number]);
+    assert.equal((await store.orderRow(order.id)).paystack_reference, order.order_number);
+  });
+
+  test('for an order the shop had cancelled: it goes back, and the email says why', async () => {
+    const buyer = await shopper([await store.product()]);
+    const order = await buyer.order();
+    await buyer.openPaymentPage(order);
+    await store.admin('PUT', `/orders/${order.id}/status`, { status: 'cancelled' });
+    await store.pay(order);
+    assert.deepEqual(await standing(order), ['cancelled', 'refunded']);
+    const [email] = await refundEmails(order);
+    assert.match(email, /This payment arrived after the order was cancelled, so we've sent it back\./);
   });
 });
 
