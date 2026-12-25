@@ -129,6 +129,8 @@ An email address, a name, an address, a town, a region and a phone number, howev
 
 The address is saved in the customer's address book. If it's already there but lacks the region or phone number, those are filled in.
 
+**Store credit and points** have to be there when the order is placed. If the customer spent some after the checkout page opened, or their sign-in has ended, the order would cost more than the page said. So it isn't placed: the answer is a 409, and its `details` say what's left for the page to count on (`src/utils/creditAndPoints.js`).
+
 ## Two-factor sign-in
 
 With it on, signing in takes the password or Google, and then a code: six digits from the authenticator app, or one of ten recovery codes (`src/routes/auth.js`).
@@ -216,6 +218,7 @@ npm test           # pricing checks, then the tests in test/
 The tests go through the real routes. Among them:
 - `checkout.test.js`: order totals, coupons, store credit, stock (including two customers buying the last unit at once), and the Paystack payment that marks an order paid
 - `order-again.test.js`: ordering again before the last order is paid: what the new order takes over, a payment that was already on its way, and what stays in the bag
+- `credit-and-points.test.js`: store credit and points that were spent after the checkout page opened, or by two orders at the same moment
 - `delivery-details.test.js`: what checkout has to know before it takes an order, and what the address book keeps of it
 - `sign-in.test.js`: signing in with a password or Google, with and without two-factor sign-in, finding an account however its email address is written, how many wrong tries there are, what counts as being signed in, and what it takes to change how an account signs in or to delete it
 - `bag.test.js`: whose bag it is after a pause, when a sign-in has ended, and when a guest signs in, and how many of something fit in it
