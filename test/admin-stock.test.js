@@ -116,3 +116,70 @@ describe('adding to the stock or taking off it', { skip }, () => {
     assert.deepEqual((await restock(99999999, 1)).body.failed, [{ id: 99999999, reason: 'Variant not found' }]);
   });
 });
+
+describe('importing a file that was exported earlier', { skip }, () => {
+  // A product with 10 of M / Black, and the file as it's exported now. `put`
+  // imports it with something typed in: { stock: 15 }.
+  async function exported() {
+    const { productId, variantId } = await store.product({ stock: 10 });
+    const [columns, ...lines] = (await store.exportCsv()).split('\n').filter((line, i) => i === 0 || line.startsWith(`"${productId}",`));
+    const put = (typed = {}) => store.importCsv([columns, ...lines.map((line) => {
+      const cells = line.split(',');
+      for (const [column, value] of Object.entries(typed)) cells[columns.split(',').indexOf(column)] = value;
+      return cells.join(',');
+    })].join('\n'));
+    const saved = async () => ({
+      price: Number((await store.one('SELECT price FROM products WHERE id = $1', [productId])).price),
+      stock: await store.stockOf(variantId),
+    });
+    const { slug } = await store.one('SELECT slug FROM products WHERE id = $1', [productId]);
+    return { slug, variantId, put, saved };
+  }
+  const updated = { created: 0, updated: 1, skipped: [] };
+
+  test('keeps the sales made since', async () => {
+    const { variantId, put, saved } = await exported();
+    await store.placeOrder({ variantId, qty: 4 });
+    assert.deepEqual((await put({ price: 250 })).body, updated);
+    assert.deepEqual(await saved(), { price: 250, stock: 6 });
+  });
+
+  test('sets the stock that was typed, once or twice', async () => {
+    const { put, saved } = await exported();
+    // Twice: a line that couldn't be saved is put right, and the file imported again.
+    for (const time of ['once', 'twice']) assert.deepEqual((await put({ stock: 15 })).body, updated, time);
+    assert.deepEqual(await saved(), { price: 200, stock: 15 });
+  });
+
+  test("doesn't use a number typed over one that has changed, says so, and saves the rest", async () => {
+    const { slug, variantId, put, saved } = await exported();
+    await store.placeOrder({ variantId, qty: 4 });
+    assert.deepEqual((await put({ price: 250, stock: 15 })).body, { ...updated, skipped: [{
+      slug,
+      reason: "M / Black: the stock went from 10 to 6 after this file was exported, so your 15 wasn't used. Set it on the product's page. The rest of the product was saved.",
+    }] });
+    assert.deepEqual(await saved(), { price: 250, stock: 6 });
+  });
+
+  test("doesn't add the same pieces again after a sale", async () => {
+    const { variantId, put, saved } = await exported();
+    await put({ stock: 15 });
+    await store.placeOrder({ variantId, qty: 2 });
+    assert.equal((await put({ stock: 15 })).body.skipped.length, 1);
+    assert.equal((await saved()).stock, 13);
+  });
+
+  test('takes a 0 whatever sold meanwhile: no more to sell', async () => {
+    const { variantId, put, saved } = await exported();
+    await store.placeOrder({ variantId, qty: 4 });
+    assert.deepEqual((await put({ stock: 0 })).body, updated);
+    assert.equal((await saved()).stock, 0);
+  });
+
+  test("sets the numbers of a file that doesn't say what the stock was", async () => {
+    const { variantId, put, saved } = await exported();
+    await store.placeOrder({ variantId, qty: 4 });
+    assert.deepEqual((await put({ stock: 15, stock_when_exported: '' })).body, updated);
+    assert.equal((await saved()).stock, 15);
+  });
+});
