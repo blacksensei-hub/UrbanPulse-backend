@@ -135,7 +135,7 @@ describe('the discount code in it', { skip }, () => {
     const res = await fetch(`${base}/api/orders`, {
       method: 'POST',
       headers: { 'content-type': 'application/json', authorization: `Bearer ${signAccess(user)}` },
-      body: JSON.stringify({ email, coupon_code: code, shipping_address: { name: 'Ama', line1: '12 Oxford St', city: 'Accra', phone: '0244000000' } }),
+      body: JSON.stringify({ email, coupon_code: code, shipping_address: { name: 'Ama', line1: '12 Oxford St', city: 'Accra', state: 'Greater Accra', phone: '0244000000' } }),
     });
     return { status: res.status, body: await res.json() };
   }
