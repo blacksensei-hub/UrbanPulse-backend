@@ -952,7 +952,7 @@ router.post('/orders/:id/refund', asyncHandler(async (req, res) => {
   await tx(async (c) => {
     await c.query(
       'INSERT INTO order_status_history (order_id, status, note) VALUES ($1,$2,$3)',
-      [order.id, 'refunded', 'Refunded via Paystack by admin']
+      [order.id, 'refunded', 'Refunded through Paystack']
     );
 
     // Restock: only non-preorder items actually decremented stock at order
@@ -1064,7 +1064,7 @@ router.post('/orders/:id/confirm-cod', asyncHandler(async (req, res) => {
     if (!existing) throw notFound("We couldn't find that order.");
     if (existing.payment_method !== 'cod') throw badRequest('Not a COD order');
     if (existing.status !== 'awaiting_confirmation') throw badRequest('Order is not awaiting confirmation');
-    return setOrderStatus(c, existing, 'processing', { note: 'COD order confirmed by admin' });
+    return setOrderStatus(c, existing, 'processing', { note: "Order confirmed. You'll pay in cash when it arrives." });
   });
   await logAdminAction(req.user.id, 'order.cod.confirm', { id: order.id }, req.ip);
   await notifyOrderStatus(order);
@@ -1104,7 +1104,7 @@ router.post('/orders/:id/cancel-cod', asyncHandler(async (req, res) => {
     if (!['awaiting_confirmation', 'processing'].includes(existing.status)) {
       throw badRequest('Order cannot be cancelled in its current state');
     }
-    return setOrderStatus(c, existing, 'cancelled', { note: 'COD order cancelled — stock restored' });
+    return setOrderStatus(c, existing, 'cancelled', { note: 'Cancelled by the store' });
   });
   await logAdminAction(req.user.id, 'order.cod.cancel', { id: order.id }, req.ip);
   res.json(order);

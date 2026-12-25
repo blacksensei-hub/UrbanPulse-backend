@@ -222,7 +222,7 @@ router.post(
       if (payment_method === 'cod') {
         await c.query(
           'INSERT INTO order_status_history (order_id, status, note) VALUES ($1,$2,$3)',
-          [orderId, 'awaiting_confirmation', 'COD order placed — awaiting admin confirmation']
+          [orderId, 'awaiting_confirmation', "Cash on delivery. We'll call or WhatsApp you to confirm."]
         );
       }
 

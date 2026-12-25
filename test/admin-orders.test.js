@@ -516,6 +516,27 @@ describe('the cash-on-delivery buttons', { skip }, () => {
   });
 });
 
+test("an order's history is written for the customer, who can read it", { skip }, async () => {
+  const { variantId } = await store.product();
+  const [cancelled, collected] = [await store.placeOrder({ variantId }), await store.placeOrder({ variantId })];
+  const refunded = await store.paidOrder({ variantId });
+  await store.db.query('UPDATE orders SET paystack_reference = order_number WHERE id = $1', [refunded.id]);
+  for (const [order, button] of [[cancelled, 'confirm-cod'], [cancelled, 'cancel-cod'], [collected, 'mark-paid'], [refunded, 'refund']]) {
+    assert.equal((await store.admin('POST', `/orders/${order.id}/${button}`)).status, 200);
+  }
+  const notes = [];
+  for (const order of [cancelled, collected, refunded]) notes.push(...(await store.history(order.id)).map((h) => h.note).filter(Boolean));
+  assert.deepEqual(notes, [
+    "Cash on delivery. We'll call or WhatsApp you to confirm.",
+    "Order confirmed. You'll pay in cash when it arrives.",
+    'Cancelled by the store',
+    "Cash on delivery. We'll call or WhatsApp you to confirm.",
+    'Cash collected on delivery',
+    'Payment confirmed via Paystack',
+    'Refunded through Paystack',
+  ]);
+});
+
 // ── Rejecting returns ────────────────────────────────────────────────
 async function requestedReturn(order, user) {
   const ret = await store.one(
