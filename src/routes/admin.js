@@ -92,6 +92,40 @@ async function saveSizeChart(productId, p, row) {
   row.fit_note = fit;
 }
 
+// What still points at something an admin wants to delete, by the table Postgres
+// names when it refuses. An order keeps what was bought and the code it used.
+const USED_BY = {
+  order_items: 'is in an order',
+  return_items: 'is in an order',
+  cart_items: "is in somebody's bag",
+  order_coupons: 'was used on an order',
+};
+
+// Runs a delete. If something still points at the row, the admin is told what
+// that is and what to do instead.
+async function unlessUsed(run, explain) {
+  try {
+    await run();
+  } catch (err) {
+    if (err.code !== '23503') throw err; // foreign key violation
+    throw new HttpError(409, explain(USED_BY[err.table] ?? 'is still used in the store'));
+  }
+}
+
+const deleteProduct = (id) => unlessUsed(
+  () => query('DELETE FROM products WHERE id = $1', [id]),
+  (why) => `This product ${why}, so it can't be deleted. Deactivate it instead to take it out of the shop.`
+);
+const deleteCoupon = (id) => unlessUsed(
+  () => query('DELETE FROM coupons WHERE id = $1', [id]),
+  (why) => `This code ${why}, so it can't be deleted. Deactivate it instead and nobody can use it.`
+);
+// A size taken off the product form.
+const removeSize = (client, { id, size, color, sku }) => unlessUsed(
+  () => client.query('DELETE FROM product_variants WHERE id = $1', [id]),
+  (why) => `${[size, color].filter(Boolean).join(' / ') || sku || 'That size'} ${why}, so it can't be removed. Nothing was saved. Reload the page and set its stock to 0 instead.`
+);
+
 const jobLastRun = new Map();
 function checkJobCooldown(jobId) {
   const last = jobLastRun.get(jobId) ?? 0;
@@ -252,62 +286,67 @@ router.put('/products/:id', asyncHandler(async (req, res) => {
   const p = req.body;
   if (p.is_preorder && p.preorder_ships_at && new Date(p.preorder_ships_at) <= new Date())
     throw badRequest('preorder_ships_at must be a future date');
-  const { rows } = await query(
-    `UPDATE products SET
-      name = COALESCE($1,name),
-      description = COALESCE($2,description),
-      price = COALESCE($3,price),
-      compare_at_price = $4,
-      images = COALESCE($5,images),
-      category = COALESCE($6,category),
-      tags = COALESCE($7,tags),
-      is_active = COALESCE($8,is_active),
-      slug = COALESCE($9,slug),
-      is_preorder = COALESCE($10,is_preorder),
-      preorder_ships_at = $11,
-      preorder_limit = $12,
-      is_featured = COALESCE($13,is_featured),
-      updated_at = NOW()
-     WHERE id = $14 RETURNING *`,
-    [p.name ?? null, p.description ?? null, p.price ?? null, p.compare_at_price ?? null,
-     p.images ?? null, normalizeCategory(p.category), p.tags ?? null, p.is_active ?? null, p.slug ?? null,
-     p.is_preorder ?? null, p.preorder_ships_at ?? null, p.preorder_limit ?? null,
-     p.is_featured ?? null, req.params.id]
-  );
-  if (!rows[0]) throw notFound();
-  // Replace variants if provided
-  if (Array.isArray(p.variants)) {
-    const existing = (await query('SELECT id FROM product_variants WHERE product_id = $1', [req.params.id])).rows;
-    const incomingIds = new Set(p.variants.filter(v => v.id).map(v => v.id));
-    for (const e of existing) {
-      if (!incomingIds.has(e.id)) {
-        await query('DELETE FROM product_variants WHERE id = $1', [e.id]);
+  // One transaction: a size that can't be removed leaves the product as it was.
+  const product = await tx(async (client) => {
+    // The sizes before the product, as orders take them (utils/stockOrder.js).
+    const { rows: existing } = Array.isArray(p.variants)
+      ? await client.query('SELECT id, size, color, sku FROM product_variants WHERE product_id = $1 ORDER BY id FOR UPDATE', [req.params.id])
+      : { rows: [] };
+    const { rows: [saved] } = await client.query(
+      `UPDATE products SET
+        name = COALESCE($1,name),
+        description = COALESCE($2,description),
+        price = COALESCE($3,price),
+        compare_at_price = $4,
+        images = COALESCE($5,images),
+        category = COALESCE($6,category),
+        tags = COALESCE($7,tags),
+        is_active = COALESCE($8,is_active),
+        slug = COALESCE($9,slug),
+        is_preorder = COALESCE($10,is_preorder),
+        preorder_ships_at = $11,
+        preorder_limit = $12,
+        is_featured = COALESCE($13,is_featured),
+        updated_at = NOW()
+       WHERE id = $14 RETURNING *`,
+      [p.name ?? null, p.description ?? null, p.price ?? null, p.compare_at_price ?? null,
+       p.images ?? null, normalizeCategory(p.category), p.tags ?? null, p.is_active ?? null, p.slug ?? null,
+       p.is_preorder ?? null, p.preorder_ships_at ?? null, p.preorder_limit ?? null,
+       p.is_featured ?? null, req.params.id]
+    );
+    if (!saved) throw notFound();
+    // Replace variants if provided
+    if (Array.isArray(p.variants)) {
+      const incomingIds = new Set(p.variants.filter(v => v.id).map(v => v.id));
+      for (const e of existing) {
+        if (!incomingIds.has(e.id)) await removeSize(client, e);
+      }
+      for (const v of p.variants) {
+        if (v.id) {
+          await client.query(
+            `UPDATE product_variants
+                SET size = $1, color = $2, sku = $3, stock = $4, price_adjustment = $5
+              WHERE id = $6 AND product_id = $7`,
+            [v.size || null, v.color || null, v.sku || null, Number(v.stock) || 0, Number(v.price_adjustment) || 0, v.id, req.params.id]
+          );
+        } else if (v.size || v.color || v.sku) {
+          await client.query(
+            `INSERT INTO product_variants (product_id,size,color,sku,stock,price_adjustment)
+             VALUES ($1,$2,$3,$4,$5,$6)`,
+            [req.params.id, v.size || null, v.color || null, v.sku || null, Number(v.stock) || 0, Number(v.price_adjustment) || 0]
+          );
+        }
       }
     }
-    for (const v of p.variants) {
-      if (v.id) {
-        await query(
-          `UPDATE product_variants
-              SET size = $1, color = $2, sku = $3, stock = $4, price_adjustment = $5
-            WHERE id = $6 AND product_id = $7`,
-          [v.size || null, v.color || null, v.sku || null, Number(v.stock) || 0, Number(v.price_adjustment) || 0, v.id, req.params.id]
-        );
-      } else if (v.size || v.color || v.sku) {
-        await query(
-          `INSERT INTO product_variants (product_id,size,color,sku,stock,price_adjustment)
-           VALUES ($1,$2,$3,$4,$5,$6)`,
-          [req.params.id, v.size || null, v.color || null, v.sku || null, Number(v.stock) || 0, Number(v.price_adjustment) || 0]
-        );
-      }
-    }
-  }
-  await saveSizeChart(rows[0].id, p, rows[0]);
-  await logAdminAction(req.user.id, 'product.update', { id: rows[0].id }, req.ip);
-  res.json(rows[0]);
+    return saved;
+  });
+  await saveSizeChart(product.id, p, product);
+  await logAdminAction(req.user.id, 'product.update', { id: product.id }, req.ip);
+  res.json(product);
 }));
 
 router.delete('/products/:id', asyncHandler(async (req, res) => {
-  await query('DELETE FROM products WHERE id = $1', [req.params.id]);
+  await deleteProduct(req.params.id);
   await logAdminAction(req.user.id, 'product.delete', { id: Number(req.params.id) }, req.ip);
   res.json({ ok: true });
 }));
@@ -335,7 +374,10 @@ router.put('/variants/:id', asyncHandler(async (req, res) => {
 }));
 
 router.delete('/variants/:id', asyncHandler(async (req, res) => {
-  await query('DELETE FROM product_variants WHERE id = $1', [req.params.id]);
+  await unlessUsed(
+    () => query('DELETE FROM product_variants WHERE id = $1', [req.params.id]),
+    (why) => `This size ${why}, so it can't be deleted. Set its stock to 0 instead.`
+  );
   res.json({ ok: true });
 }));
 
@@ -910,7 +952,7 @@ router.post('/orders/:id/refund', asyncHandler(async (req, res) => {
   await tx(async (c) => {
     await c.query(
       'INSERT INTO order_status_history (order_id, status, note) VALUES ($1,$2,$3)',
-      [order.id, 'refunded', 'Refunded via Paystack by admin']
+      [order.id, 'refunded', 'Refunded through Paystack']
     );
 
     // Restock: only non-preorder items actually decremented stock at order
@@ -1022,7 +1064,7 @@ router.post('/orders/:id/confirm-cod', asyncHandler(async (req, res) => {
     if (!existing) throw notFound("We couldn't find that order.");
     if (existing.payment_method !== 'cod') throw badRequest('Not a COD order');
     if (existing.status !== 'awaiting_confirmation') throw badRequest('Order is not awaiting confirmation');
-    return setOrderStatus(c, existing, 'processing', { note: 'COD order confirmed by admin' });
+    return setOrderStatus(c, existing, 'processing', { note: "Order confirmed. You'll pay in cash when it arrives." });
   });
   await logAdminAction(req.user.id, 'order.cod.confirm', { id: order.id }, req.ip);
   await notifyOrderStatus(order);
@@ -1062,7 +1104,7 @@ router.post('/orders/:id/cancel-cod', asyncHandler(async (req, res) => {
     if (!['awaiting_confirmation', 'processing'].includes(existing.status)) {
       throw badRequest('Order cannot be cancelled in its current state');
     }
-    return setOrderStatus(c, existing, 'cancelled', { note: 'COD order cancelled — stock restored' });
+    return setOrderStatus(c, existing, 'cancelled', { note: 'Cancelled by the store' });
   });
   await logAdminAction(req.user.id, 'order.cod.cancel', { id: order.id }, req.ip);
   res.json(order);
@@ -1185,7 +1227,7 @@ router.put('/coupons/:id', asyncHandler(async (req, res) => {
 }));
 
 router.delete('/coupons/:id', asyncHandler(async (req, res) => {
-  await query('DELETE FROM coupons WHERE id = $1', [req.params.id]);
+  await deleteCoupon(req.params.id);
   await logAdminAction(req.user.id, 'coupon.delete', { id: Number(req.params.id) }, req.ip);
   res.json({ ok: true });
 }));
@@ -2216,8 +2258,6 @@ router.get('/activity', asyncHandler(async (req, res) => {
 function bulkFailure(id, err) {
   if (err instanceof HttpError) return { id, reason: err.message };
   logger.error('Bulk action failed for one row', { id, err: err.message, code: err.code });
-  // Foreign key violation: deleting something that other rows point to.
-  if (err.code === '23503') return { id, reason: "Something else in the store still uses it, so it can't be deleted" };
   return { id, reason: GENERIC_ERROR };
 }
 
@@ -2330,7 +2370,7 @@ router.post(
             await query('UPDATE products SET is_active = false WHERE id = $1', [id]);
             warnings.push({ id, message: 'Deactivated instead of deleted (has order history)' });
           } else {
-            await query('DELETE FROM products WHERE id = $1', [id]);
+            await deleteProduct(id);
             await logAdminAction(req.user.id, 'product.delete', { id }, req.ip);
           }
         } else if (action === 'activate') {
@@ -2406,7 +2446,7 @@ router.post(
     for (const id of ids) {
       try {
         if (action === 'delete') {
-          await query('DELETE FROM coupons WHERE id = $1', [id]);
+          await deleteCoupon(id);
           await logAdminAction(req.user.id, 'coupon.delete', { id }, req.ip);
         } else {
           await query('UPDATE coupons SET is_active = $1 WHERE id = $2', [action === 'activate', id]);
