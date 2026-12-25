@@ -121,6 +121,7 @@ To run one by hand on GitHub: Actions → run a scheduled job → Run workflow. 
 - **An access token lasts 15 minutes, a refresh token 7 days.** On a 401, the shop trades the refresh token for a new pair (`POST /api/auth/refresh`). Pages that also work without an account, like the bag and checkout, recognise the customer by the refresh token themselves (`optionalAuth`), so nobody turns into a guest by pausing.
 - **A replaced refresh token counts for another half minute,** for requests on their way and for tabs that renew at the same moment (`src/utils/signIns.js`). Once a sign-in has ended, none of its tokens count.
 - **What a guest put in their bag comes along when they sign in** (`src/utils/bag.js`). Something in both bags is kept once, with the larger number.
+- **How many of one size fit in the bag:** as many as are in stock, up to 99. A pre-order is sold before it's in stock, so only the 99 counts there, and the product's own limit once it's ordered.
 
 ## What an order needs
 
@@ -217,7 +218,7 @@ The tests go through the real routes. Among them:
 - `order-again.test.js`: ordering again before the last order is paid: what the new order takes over, a payment that was already on its way, and what stays in the bag
 - `delivery-details.test.js`: what checkout has to know before it takes an order, and what the address book keeps of it
 - `sign-in.test.js`: signing in with a password or Google, with and without two-factor sign-in, finding an account however its email address is written, how many wrong tries there are, what counts as being signed in, and what it takes to change how an account signs in or to delete it
-- `bag.test.js`: whose bag it is after a pause, when a sign-in has ended, and when a guest signs in
+- `bag.test.js`: whose bag it is after a pause, when a sign-in has ended, and when a guest signs in, and how many of something fit in it
 - `order-access.test.js`: who can open an order, get its receipt, pay for it or return it, and coming back from Paystack
 - `request-limits.test.js`: how many customers can use the store from one internet address, and when a script is stopped
 - `order-expiry.test.js` and `money-back.test.js`: releasing unpaid orders, and refunds of every kind
