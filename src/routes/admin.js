@@ -1414,7 +1414,7 @@ router.get('/returns', asyncHandler(async (req, res) => {
             u.name  AS customer_name,
             u.email AS customer_email,
             o.order_number,
-            COUNT(ri.id)::int AS item_count
+            COALESCE(SUM(ri.quantity), 0)::int AS item_count
      FROM returns r
      JOIN users u  ON u.id = r.user_id
      JOIN orders o ON o.id = r.order_id
@@ -1753,7 +1753,7 @@ router.get('/customers/:id/orders', asyncHandler(async (req, res) => {
   const { rows } = await query(
     `SELECT o.id, o.order_number, o.total, o.status, o.payment_status,
             o.payment_method, o.created_at,
-            COUNT(oi.id)::int AS item_count
+            COALESCE(SUM(oi.quantity), 0)::int AS item_count
      FROM orders o
      LEFT JOIN order_items oi ON oi.order_id = o.id
      WHERE o.user_id = $1
@@ -2007,7 +2007,7 @@ router.get('/today', asyncHandler(async (req, res) => {
                   COALESCE(u.name, o.email) AS customer_name,
                   COALESCE(u.phone, o.shipping_address->>'phone') AS customer_phone,
                   COALESCE(u.email, o.email) AS customer_email,
-                  COUNT(oi.id)::int AS items_count
+                  COALESCE(SUM(oi.quantity), 0)::int AS items_count
            FROM orders o
            LEFT JOIN users u ON u.id = o.user_id
            LEFT JOIN order_items oi ON oi.order_id = o.id
@@ -2021,7 +2021,7 @@ router.get('/today', asyncHandler(async (req, res) => {
     // 5a. Orders to ship (paid + processing)
     query(`SELECT o.id, o.order_number, o.created_at, o.total AS total_ghs,
                   COALESCE(u.name, o.email) AS customer_name,
-                  COUNT(oi.id)::int AS items_count,
+                  COALESCE(SUM(oi.quantity), 0)::int AS items_count,
                   bool_or(oi.is_preorder) AS has_preorder
            FROM orders o
            LEFT JOIN users u ON u.id = o.user_id
@@ -2036,7 +2036,7 @@ router.get('/today', asyncHandler(async (req, res) => {
     // 6a. Returns awaiting approval
     query(`SELECT r.id, r.rma_number, r.created_at,
                   u.name AS customer_name, o.order_number,
-                  COUNT(ri.id)::int AS items_count,
+                  COALESCE(SUM(ri.quantity), 0)::int AS items_count,
                   STRING_AGG(DISTINCT r.reason_code, ', ') AS reason_summary
            FROM returns r
            JOIN users u ON u.id = r.user_id
