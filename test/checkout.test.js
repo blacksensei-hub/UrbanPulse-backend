@@ -323,10 +323,10 @@ describe('coupons', { skip }, () => {
 
 // ── Store credit ─────────────────────────────────────────────────────
 describe('store credit', { skip }, () => {
-  test('is capped at the balance, deducted, and written to the ledger', async () => {
+  test('is deducted, and written to the ledger', async () => {
     const user = await customer({ credit: 40 });
     const { variantId } = await product({ price: 200 });
-    const { body } = await placeOrder({ lines: [{ variantId }], user, body: { apply_store_credit_ghs: 100 } });
+    const { body } = await placeOrder({ lines: [{ variantId }], user, body: { apply_store_credit_ghs: 40 } });
     assert.equal(money(body.total), 255 - 40);
     const { rows: [u] } = await db.query('SELECT store_credit_ghs FROM users WHERE id = $1', [user.id]);
     assert.equal(money(u.store_credit_ghs), 0);
@@ -346,8 +346,8 @@ describe('store credit', { skip }, () => {
 
   test("a guest can't spend store credit", async () => {
     const { variantId } = await product({ price: 200 });
-    const { body } = await placeOrder({ lines: [{ variantId }], body: { apply_store_credit_ghs: 100 } });
-    assert.equal(money(body.total), 255);
+    const { status, body } = await placeOrder({ lines: [{ variantId }], body: { apply_store_credit_ghs: 100 } });
+    assert.deepEqual([status, body.details], [409, { credit: 0, points: 0 }]);
   });
 });
 

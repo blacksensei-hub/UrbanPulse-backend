@@ -9,6 +9,7 @@ import { redeemPoints } from '../utils/loyalty.js';
 import { logger } from '../utils/logger.js';
 import { shippingFor, bundleDiscount, orderTotals } from '../utils/pricing.js';
 import { resolveCoupon } from '../utils/coupons.js';
+import { creditAndPoints, hasLess } from '../utils/creditAndPoints.js';
 import { deliveryDetails } from '../utils/deliveryDetails.js';
 import { sameMailbox } from '../utils/emailAddress.js';
 import { addOrderItem } from '../utils/orderItems.js';
@@ -169,37 +170,22 @@ router.post(
       }
 
       // Store credit and loyalty points are only a signed-in customer's, read
-      // fresh here. Tax, credit, points and the total come from orderTotals in
-      // utils/pricing.js, the same function the checkout page shows, applied
-      // coupon → store credit → points. Points are only calculated here; the
-      // balance changes via redeemPoints() once the order row exists.
-      let creditAvailable = 0;
-      if (req.user && Number(apply_store_credit_ghs) > 0) {
-        const { rows: [creditRow] } = await c.query(
-          'SELECT store_credit_ghs AS bal FROM users WHERE id = $1',
-          [req.user.id]
-        );
-        creditAvailable = Number(creditRow?.bal ?? 0);
-      }
-      const loyaltyOn = Boolean(req.user) && Number(apply_loyalty_points) > 0
-        && cfg.feature_loyalty !== 'false' && cfg.feature_loyalty !== false;
-      let pointsBalance = 0;
-      if (loyaltyOn) {
-        const { rows: [loyaltyRow] } = await c.query(
-          'SELECT loyalty_points AS bal FROM users WHERE id = $1',
-          [req.user.id]
-        );
-        pointsBalance = Number(loyaltyRow?.bal ?? 0);
-      }
+      // fresh here, and an order that counts on more than there is isn't placed:
+      // it would cost more than the page said. Tax, credit, points and the total
+      // come from orderTotals in utils/pricing.js, the same function the checkout
+      // page shows, applied coupon → store credit → points. Both balances change
+      // below, once the order row exists.
+      const has = await creditAndPoints(c, req.user, cfg);
+      if (Number(apply_store_credit_ghs) > has.credit || Number(apply_loyalty_points) > has.points) throw hasLess(req.user, has);
       const totals = orderTotals({
         subtotal, shipping,
         bundleDiscount: bundle.discount,
         couponDiscount: discount,
         taxRatePercent: cfg.tax_rate_percent ?? 12.5,
-        creditRequested: creditAvailable > 0 ? apply_store_credit_ghs : 0,
-        creditAvailable,
-        pointsRequested: loyaltyOn ? apply_loyalty_points : 0,
-        pointsBalance,
+        creditRequested: apply_store_credit_ghs,
+        creditAvailable: has.credit,
+        pointsRequested: apply_loyalty_points,
+        pointsBalance: has.points,
         minRedeemPoints: cfg.loyalty_min_redeem_points ?? 100,
         redeemRateGhs: cfg.loyalty_redeem_rate_ghs ?? 0.1,
       });
@@ -250,12 +236,14 @@ router.post(
         if (!counted.rows.length) throw badRequest('Coupon usage limit reached');
       }
 
-      // Deduct store credit atomically with the order
+      // Deduct store credit atomically with the order, and only if it's still
+      // there: another order of theirs can have spent it since we looked.
       if (creditApplied > 0) {
-        await c.query(
-          'UPDATE users SET store_credit_ghs = store_credit_ghs - $1 WHERE id = $2',
+        const { rowCount: spent } = await c.query(
+          'UPDATE users SET store_credit_ghs = store_credit_ghs - $1 WHERE id = $2 AND store_credit_ghs >= $1',
           [creditApplied, req.user.id]
         );
+        if (!spent) throw hasLess(req.user, await creditAndPoints(c, req.user, cfg));
         await c.query(
           `INSERT INTO store_credit_ledger (user_id, amount_ghs, reason, related_id)
            VALUES ($1, $2, 'spent_on_order', $3)`,
