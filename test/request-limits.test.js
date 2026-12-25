@@ -8,7 +8,7 @@ import { after, before, describe, test } from 'node:test';
 import assert from 'node:assert/strict';
 
 import express from 'express';
-import { alertLimiter, dropLimiter, generalLimiter, lookupLimiter } from '../src/utils/rateLimiter.js';
+import { alertLimiter, attemptLimiter, dropLimiter, generalLimiter, lookupLimiter } from '../src/utils/rateLimiter.js';
 
 let server;
 let base;
@@ -20,6 +20,7 @@ before(async () => {
   app.get('/track', lookupLimiter, answer);
   app.get('/drops', dropLimiter, answer);
   app.get('/alerts', alertLimiter, answer);
+  app.get('/attempts', attemptLimiter, answer);
   server = app.listen(0, '127.0.0.1');
   await new Promise((resolve) => server.once('listening', resolve));
   base = `http://127.0.0.1:${server.address().port}`;
@@ -57,6 +58,7 @@ describe('one internet address', () => {
   for (const [what, path, message] of [
     ['the drop list', '/drops', 'Too many sign-ups from your connection. Try again in a few minutes.'],
     ['"tell me when it\'s back"', '/alerts', 'Too many requests from your connection. Try again in a few minutes.'],
+    ['the button that places an order', '/attempts', 'Too many requests from your connection. Try again in a few minutes.'],
   ]) {
     test(`a hundred people can use ${what} within ten minutes`, async () => {
       assert.equal(await getThrough(path, '198.51.100.4', 120), 100);
