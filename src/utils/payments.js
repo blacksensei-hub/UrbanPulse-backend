@@ -21,24 +21,27 @@ import { awardPointsForOrder } from './loyalty.js';
 import { getSettings } from './settingsCache.js';
 import { initializeTransaction, refundTransaction, verifyTransaction } from './paystackHelper.js';
 import { badRequest } from './helpers.js';
-import { reinstateExpiredOrder } from './refunds.js';
+import { lastCancelNote, reinstateExpiredOrder, REPLACED_NOTE } from './refunds.js';
 
 /**
- * Opens a Paystack payment page for an order and saves its reference on it.
+ * Opens the Paystack payment page for an order and saves its reference on it.
  * Returns Paystack's data; `authorization_url` is where the customer pays.
  * For an order from the checkout, `cartId` is the bag it's from. "Cancel" on the
  * payment page leads back to the checkout, and the bag keeps what was ordered
  * until it's paid.
+ *
+ * An order has one payment page, so it can't be paid for twice: Paystack takes
+ * one payment for a reference, and a page that's open can't be closed from here.
+ * The checkout doesn't need a second one. Each time, it places a new order that
+ * takes the last one's place (replaceOrder.js).
  */
 export async function startPayment(order, channels = ['mobile_money', 'card', 'bank'], cartId = null) {
-  // First init uses the order_number as the Paystack reference (easy manual
-  // correlation). Retries after a prior successful init need a fresh suffixed
-  // reference — Paystack rejects re-initializing a reference it has seen.
-  // Webhook/verify/refund all correlate via the stored paystack_reference
-  // column, so a changed reference stays consistent end-to-end.
-  const reference = order.paystack_reference
-    ? `${order.order_number}-R${Date.now().toString(36)}`
-    : order.order_number;
+  if (order.paystack_reference) {
+    throw badRequest("This order's payment page has already been opened. Please place it again.");
+  }
+  // Paystack refuses a reference it has seen before, so this holds even if two
+  // requests get here at once.
+  const reference = order.order_number;
   const email = order.email || order.shipping_address?.email;
   if (!email) throw badRequest('Add an email address so we can send your receipt.');
 
@@ -92,16 +95,17 @@ export function chargeCovers(order, charge) {
     && Number(charge?.amount) >= Math.round(Number(order.total) * 100);
 }
 
-// A reference this server issued for the order: its order number, or the
-// order number with a retry suffix (see /api/checkout/session).
+// A reference this server issued for the order: its order number, or that with
+// a suffix. Orders from before December 2026 got one of those each time their
+// payment page was opened again.
 const referenceIsFor = (order, reference) =>
   reference === order.order_number || reference.startsWith(`${order.order_number}-R`);
 
 /**
  * The order a successful charge is for, locked for update. Matched by the
- * stored reference; if the order has been given a newer reference since
- * (the payment page opened twice), by the order id in the charge's
- * metadata, as long as the reference is still one issued for that order.
+ * stored reference; if an older order was given a newer reference since, by
+ * the order id in the charge's metadata, as long as the reference is still one
+ * issued for that order.
  */
 async function orderForCharge(c, reference, charge) {
   const byRef = await c.query('SELECT * FROM orders WHERE paystack_reference = $1 FOR UPDATE', [reference]);
@@ -113,6 +117,10 @@ async function orderForCharge(c, reference, charge) {
   return order && referenceIsFor(order, reference) ? order : null;
 }
 
+// A payment that was made, whatever has become of it since: one that's being
+// sent back, or has been, is a kind of "reversed".
+const wasMade = (charge) => charge?.status === 'success' || /^revers/i.test(charge?.status);
+
 // How long after paying a customer can take to get back from Paystack.
 const BACK_WITHIN_MS = 30 * 60 * 1000;
 
@@ -123,7 +131,8 @@ const BACK_WITHIN_MS = 30 * 60 * 1000;
  * order's emails and on its receipt.
  */
 export async function orderJustPaid(reference, charge) {
-  const paidAt = Date.parse(charge?.paid_at);
+  if (!wasMade(charge)) return null;
+  const paidAt = Date.parse(charge.paid_at);
   if (!(Date.now() - paidAt < BACK_WITHIN_MS)) return null; // or Paystack gave no time
   const order = await tx((c) => orderForCharge(c, reference, charge));
   return order && chargeCovers(order, charge) ? order : null;
@@ -156,8 +165,8 @@ export async function confirmPayment(reference, charge) {
       }
       note = 'Paid after the order expired; its stock was still there, so it was reinstated';
     }
-    // With the reference that was paid, which a refund needs: a newer payment
-    // page may have been opened since.
+    // With the reference that was paid, which a refund needs: an older order may
+    // have been given a newer one since.
     const { rows } = await c.query(
       `UPDATE orders SET payment_status = 'paid', status = 'processing', paystack_reference = $2
         WHERE id = $1 AND payment_status <> 'paid' RETURNING *`,
@@ -242,10 +251,19 @@ export async function refundPayment(order, reference, amount, { adminId = null }
   logger.warn('Refunded a payment for a cancelled order', { orderId: order.id, reference, amount });
   const email = order.email || order.shipping_address?.email;
   if (email) {
-    await sendEmail({ to: email, ...emailTemplates.refunded({ ...order, total: amount }) })
+    const why = await whySentBack(order.id).catch(() => ''); // the email can do without it
+    await sendEmail({ to: email, ...emailTemplates.refunded({ ...order, total: amount }, why) })
       .catch((err) => logger.error('Late-payment refund email failed', { orderId: order.id, err: err.message }));
   }
   return true;
+}
+
+// Why the payment for a cancelled order went back, for the customer's email.
+async function whySentBack(orderId) {
+  const note = await lastCancelNote({ query }, orderId);
+  return note?.startsWith(REPLACED_NOTE)
+    ? "You placed a newer order instead of this one, so we've sent this payment back. The newer order is paid for separately."
+    : "This payment arrived after the order was cancelled, so we've sent it back.";
 }
 
 // Confirmation email and SMS, and referral credit. Awaited, not left

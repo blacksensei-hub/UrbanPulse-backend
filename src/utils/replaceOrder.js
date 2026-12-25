@@ -8,7 +8,7 @@ import { HttpError } from './helpers.js';
 import { openOrder } from './orderAccess.js';
 import { setOrderStatus } from './orderStatus.js';
 import { askPaystack, confirmPayment } from './payments.js';
-import { lockOrder } from './refunds.js';
+import { lockOrder, REPLACED_NOTE } from './refunds.js';
 import { lockStock } from './stockOrder.js';
 
 const PAYSTACK_TIMEOUT_MS = 5000; // the customer is waiting
@@ -69,5 +69,5 @@ export async function replaceOrder(client, { id }, { by, items }) {
     [id]
   );
   await lockStock(client, [...held, ...items]);
-  await setOrderStatus(client, order, 'cancelled', { note: `Replaced by order ${by}` });
+  await setOrderStatus(client, order, 'cancelled', { note: `${REPLACED_NOTE} ${by}` });
 }

@@ -482,10 +482,9 @@ describe('the Paystack webhook', { skip }, () => {
     assert.notEqual((await orderRow(order.id)).payment_status, 'paid');
   });
 
-  test('payment page opened twice, paid on the first: the order is still marked paid', async () => {
-    const { order, reference: first, cookie } = await orderAwaitingPayment();
-    const { body: second } = await startPayment(order.id, { cookie });
-    assert.notEqual(second.reference, first);
+  test('an older order with two payment pages, paid on the first, is still marked paid', async () => {
+    const { order, reference: first } = await orderAwaitingPayment();
+    await db.query('UPDATE orders SET paystack_reference = $1 WHERE id = $2', [`${first}-Rlz3k9q`, order.id]);
     await webhook(chargeSuccess({ reference: first, amountGhs: money(order.total), orderId: order.id }));
     // Under the first reference: that's the one to refund.
     const { payment_status, paystack_reference } = await orderRow(order.id);

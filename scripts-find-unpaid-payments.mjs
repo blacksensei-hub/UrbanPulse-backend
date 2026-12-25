@@ -23,8 +23,8 @@ import pg from 'pg';
 
 const PAYSTACK_API = process.env.PAYSTACK_API_URL || 'https://api.paystack.co';
 
-// A reference this server issued for the order: its order number, or the
-// order number with a retry suffix (see src/routes/checkout.js).
+// A reference this server issued for the order: its order number, or that with
+// a suffix (see src/utils/payments.js).
 const referenceIsFor = (order, reference) =>
   reference === order.order_number || String(reference).startsWith(`${order.order_number}-R`);
 

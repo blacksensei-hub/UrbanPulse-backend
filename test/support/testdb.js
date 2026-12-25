@@ -49,6 +49,12 @@ export async function createTestDatabase(name) {
   return url.toString();
 }
 
+/**
+ * Drops it once the app's connections have closed, which its pool doesn't wait
+ * for. PostgreSQL gives them 5 seconds. FORCE would cut them off, and the app
+ * exits when it loses a connection; it's only for one that a test left open.
+ */
 export async function dropTestDatabase(name) {
-  await withAdmin((c) => c.query(`DROP DATABASE IF EXISTS ${name} WITH (FORCE)`));
+  await withAdmin((c) => c.query(`DROP DATABASE IF EXISTS ${name}`)
+    .catch(() => c.query(`DROP DATABASE IF EXISTS ${name} WITH (FORCE)`)));
 }

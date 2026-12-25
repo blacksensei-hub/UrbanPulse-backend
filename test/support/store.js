@@ -2,9 +2,9 @@
 //
 // The store as an admin works on it, for a test file: the real routes on a
 // throwaway database, with stand-ins for what's outside it. Paystack makes
-// payment links (or refuses to), says how a payment stands (unless it's down)
-// and accepts refunds, and the mail server and the SMS service keep what they
-// were asked to send.
+// payment links (or refuses to), one for a reference, says how a payment stands
+// (unless it's down) and accepts refunds, and the mail server and the SMS service
+// keep what they were asked to send.
 
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
@@ -51,6 +51,7 @@ export async function openStore(name) {
     if (u === 'https://api.paystack.co/transaction/initialize') {
       if (paystack.refuseLink) return Response.json({ status: false, message: paystack.refuseLink }, { status: 400 });
       const body = JSON.parse(options.body);
+      if (paystack.links.some((link) => link.reference === body.reference)) return Response.json({ status: false, message: 'Duplicate Transaction Reference' }, { status: 400 });
       paystack.links.push(body);
       return Response.json({ status: true, data: { authorization_url: `https://checkout.paystack.test/${body.reference}`, access_code: 'ac', reference: body.reference } });
     }
@@ -68,6 +69,8 @@ export async function openStore(name) {
     if (u === 'https://api.paystack.co/refund') {
       const { transaction, amount } = JSON.parse(options.body);
       paystack.refunds.push({ transaction, amount });
+      const charge = paystack.charges.get(transaction);
+      if (charge && amount >= charge.amount) charge.status = 'reversed';
       return Response.json({ status: true, data: { status: 'pending' } });
     }
     if (new URL(u).hostname !== '127.0.0.1') throw new Error(`Unexpected outside call: ${u}`);
