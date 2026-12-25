@@ -10,7 +10,7 @@ import { vatRatePercent } from './vat.js';
 
 const money = (v) => +Number(v).toFixed(2);
 
-/** A quantity from a form. The upper limit catches a barcode scanned into it. */
+/** A quantity from a form or a bag. The upper limit catches a barcode scanned into it. */
 export function wholeQuantity(value) {
   const n = Number(value);
   if (!Number.isInteger(n) || n < 1 || n > 9999) throw badRequest('Quantities must be whole numbers from 1 to 9999');
@@ -75,7 +75,7 @@ async function giveBack(client, item, quantity) {
 
 /** Adds a line to an order: `item` is a variant (see variantsById) with a quantity. */
 export async function addOrderItem(client, orderId, item) {
-  await take(client, item, item.quantity);
+  await take(client, item, wholeQuantity(item.quantity));
   await client.query(
     `INSERT INTO order_items
       (order_id, product_name, product_image, quantity, unit_price,

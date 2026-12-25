@@ -3,7 +3,7 @@
 // Whose bag it is. A customer who pauses keeps theirs: after 15 minutes their
 // access token runs out, and the refresh token says who they are. A sign-in that
 // has ended counts as a guest. And what a guest put in their bag comes along when
-// they sign in.
+// they sign in. Also how many of something can be in a bag.
 
 import { after, before, beforeEach, describe, test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -13,7 +13,7 @@ import jwt from 'jsonwebtoken';
 import { generateSecret, generateSync } from 'otplib';
 
 import { skipReason } from './support/testdb.js';
-import { openStore } from './support/store.js';
+import { address, openStore } from './support/store.js';
 
 // false, not null: node:test treats `skip: null` as "skip".
 const skip = skipReason() || false;
@@ -200,6 +200,73 @@ describe('a sign-in that has ended', { skip }, () => {
       await store.db.query('ALTER TABLE users_away RENAME TO users');
     }
     assert.deepEqual(await browser.bag(), having([tee, 1]));
+  });
+});
+
+describe('how many of something is in the bag', { skip }, () => {
+  async function change(browser, item, quantity) {
+    const { body } = await browser.call('GET', '/cart');
+    const line = body.items.find((it) => it.variant_id === item.variantId);
+    return browser.call('PUT', `/cart/items/${line.id}`, { quantity });
+  }
+
+  test('a pre-order can go up while none are in stock, and is ordered like that', async () => {
+    const boots = await store.product({ stock: 0, preorder: {} });
+    const browser = shopper();
+    await browser.add(boots);
+    assert.deepEqual(inBag(await change(browser, boots, 3)), having([boots, 3]));
+    const order = await browser.order();
+    assert.deepEqual((await store.lines(order.id)).map((line) => line.quantity), [3]);
+    assert.deepEqual([await store.preorders(boots.productId), await store.stockOf(boots.variantId)], [3, 0]);
+  });
+
+  test('anything else goes as far as the stock does, and fewer is always possible', async () => {
+    const scarf = await store.product({ stock: 3 });
+    const browser = shopper();
+    await browser.add(scarf);
+    assert.deepEqual(inBag(await change(browser, scarf, 3)), having([scarf, 3]));
+    const { status, body } = await change(browser, scarf, 4);
+    assert.deepEqual([status, body.error], [400, 'Only 3 in stock']);
+    await store.db.query('UPDATE product_variants SET stock = 1 WHERE id = $1', [scarf.variantId]);
+    assert.deepEqual(inBag(await change(browser, scarf, 2)), having([scarf, 2]));
+  });
+
+  test('99 of one size fit in it', async () => {
+    const boots = await store.product({ stock: 0, preorder: {} });
+    const browser = shopper();
+    for (const item of [boots, tee]) {
+      await browser.add(item);
+      assert.equal((await change(browser, item, 99)).status, 200);
+      const { status, body } = await change(browser, item, 100);
+      assert.deepEqual([status, body.error], [400, 'You can have up to 99 of one size in your bag']);
+    }
+    // More than that can come from adding twice. It goes down one at a time.
+    assert.deepEqual(await browser.add(tee, 2), having([boots, 99], [tee, 101]));
+    assert.deepEqual(inBag(await change(browser, tee, 100)), having([boots, 99], [tee, 100]));
+  });
+
+  test('it takes a whole number, and 0 takes the thing out', async () => {
+    const browser = shopper();
+    await browser.add(tee, 2);
+    await browser.add(cap);
+    for (const quantity of [-1, 1.5, '3', null, undefined]) assert.equal((await change(browser, tee, quantity)).status, 400);
+    assert.deepEqual(await browser.bag(), having([tee, 2], [cap, 1]));
+    assert.deepEqual(inBag(await change(browser, tee, 0)), having([cap, 1]));
+  });
+
+  test('an order has at least one of everything in it', async () => {
+    const scarf = await store.product({ stock: 3 });
+    for (const quantity of [0, -1]) {
+      const browser = shopper();
+      await browser.add(scarf);
+      await browser.add(tee);
+      await store.db.query('UPDATE cart_items SET quantity = $2 WHERE variant_id = $1', [scarf.variantId, quantity]);
+      const stock = await store.stockOf(tee.variantId);
+      const res = await browser.call('POST', '/orders', { email: 'buyer@example.test', payment_method: 'cod', shipping_address: address });
+      assert.equal(res.status, 400, JSON.stringify(res.body));
+      assert.deepEqual([await store.stockOf(scarf.variantId), await store.stockOf(tee.variantId)], [3, stock]);
+      await store.db.query('DELETE FROM cart_items WHERE variant_id = $1', [scarf.variantId]);
+    }
   });
 });
 

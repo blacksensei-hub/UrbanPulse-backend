@@ -8,6 +8,10 @@ import { releaseOverdueOrders } from '../middleware/releaseOverdue.js';
 const router = express.Router();
 router.use(releaseOverdueOrders);
 
+// The most of one size that a customer can put in their bag, with the + button
+// or in one go.
+const MOST = 99;
+
 // Resolve a cart from req.user or session_id (header X-Session-Id)
 async function resolveCart(req, create = false) {
   if (req.user) {
@@ -68,7 +72,7 @@ router.post(
   optionalAuth,
   ...rejectViewAsWrites,
   body('variant_id').isInt({ min: 1 }),
-  body('quantity').isInt({ min: 1, max: 99 }),
+  body('quantity').isInt({ min: 1, max: MOST }),
   asyncHandler(async (req, res) => {
     const errors = validationResult(req);
     if (!errors.isEmpty()) throw badRequest('Validation', errors.array());
@@ -110,32 +114,38 @@ router.post(
   })
 );
 
+// { quantity }, where 0 takes it out of the bag.
 router.put(
   '/items/:id',
   optionalAuth,
   ...rejectViewAsWrites,
-  body('quantity').isInt({ min: 0, max: 99 }),
   asyncHandler(async (req, res) => {
+    const wanted = req.body.quantity;
+    if (!Number.isInteger(wanted) || wanted < 0) throw badRequest('A quantity has to be a whole number');
     const cart = await resolveCart(req, false);
     if (!cart) throw notFound('Your cart has expired. Refresh the page.');
     const id = Number(req.params.id);
-    if (req.body.quantity === 0) {
+    if (wanted === 0) {
       await query('DELETE FROM cart_items WHERE id = $1 AND cart_id = $2', [id, cart.id]);
     } else {
       const { rows } = await query(
-        `SELECT ci.quantity, pv.stock FROM cart_items ci
+        `SELECT ci.quantity, pv.stock, p.is_preorder FROM cart_items ci
          JOIN product_variants pv ON pv.id = ci.variant_id
+         JOIN products p ON p.id = pv.product_id
          WHERE ci.id = $1 AND ci.cart_id = $2`,
         [id, cart.id]
       );
       if (!rows[0]) throw notFound('That item is no longer in your cart.');
       // Fewer is always fine, even if that's still more than there is: an order
       // the customer hasn't paid yet may be holding the rest for them.
-      const { quantity, stock } = rows[0];
-      if (req.body.quantity > Math.max(stock, quantity)) throw badRequest(`Only ${stock} in stock`);
-      await query('UPDATE cart_items SET quantity = $1 WHERE id = $2 AND cart_id = $3', [
-        req.body.quantity, id, cart.id,
-      ]);
+      const { quantity, stock, is_preorder } = rows[0];
+      if (wanted > quantity) {
+        // A pre-order is sold before it's in stock. How many can be ordered
+        // ahead is checked with the order.
+        if (!is_preorder && wanted > stock) throw badRequest(`Only ${stock} in stock`);
+        if (wanted > MOST) throw badRequest(`You can have up to ${MOST} of one size in your bag`);
+      }
+      await query('UPDATE cart_items SET quantity = $1 WHERE id = $2 AND cart_id = $3', [wanted, id, cart.id]);
     }
     res.json(await cartPayload(cart.id));
   })
