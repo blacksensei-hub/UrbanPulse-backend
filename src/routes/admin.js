@@ -120,11 +120,25 @@ const deleteCoupon = (id) => unlessUsed(
   () => query('DELETE FROM coupons WHERE id = $1', [id]),
   (why) => `This code ${why}, so it can't be deleted. Deactivate it instead and nobody can use it.`
 );
+const sizeName = ({ size, color, sku }) => [size, color].filter(Boolean).join(' / ') || sku || 'That size';
 // A size taken off the product form.
-const removeSize = (client, { id, size, color, sku }) => unlessUsed(
-  () => client.query('DELETE FROM product_variants WHERE id = $1', [id]),
-  (why) => `${[size, color].filter(Boolean).join(' / ') || sku || 'That size'} ${why}, so it can't be removed. Nothing was saved. Reload the page and set its stock to 0 instead.`
+const removeSize = (client, size) => unlessUsed(
+  () => client.query('DELETE FROM product_variants WHERE id = $1', [size.id]),
+  (why) => `${sizeName(size)} ${why}, so it can't be removed. Nothing was saved. Reload the page and set its stock to 0 instead.`
 );
+
+// The stock a saved product form leaves a size with. The store goes on selling
+// while the form is open, so the form also sends the stock it showed
+// (`stock_seen`). A number nobody touched stays what it is now. One typed over a
+// number that has changed since isn't used: null. Except 0: no more to sell,
+// however many there are. A form that doesn't say what it showed gets what it
+// asks for.
+function stockToSave(now, { stock, stock_seen: seen }) {
+  const wanted = Number(stock) || 0;
+  if (seen == null) return wanted;
+  if (wanted === seen) return now;
+  return now === seen || wanted === now || wanted === 0 ? wanted : null;
+}
 
 const jobLastRun = new Map();
 function checkJobCooldown(jobId) {
@@ -286,11 +300,11 @@ router.put('/products/:id', asyncHandler(async (req, res) => {
   const p = req.body;
   if (p.is_preorder && p.preorder_ships_at && new Date(p.preorder_ships_at) <= new Date())
     throw badRequest('preorder_ships_at must be a future date');
-  // One transaction: a size that can't be removed leaves the product as it was.
+  // One transaction: a form that's refused leaves the product as it was.
   const product = await tx(async (client) => {
     // The sizes before the product, as orders take them (utils/stockOrder.js).
     const { rows: existing } = Array.isArray(p.variants)
-      ? await client.query('SELECT id, size, color, sku FROM product_variants WHERE product_id = $1 ORDER BY id FOR UPDATE', [req.params.id])
+      ? await client.query('SELECT id, size, color, sku, stock FROM product_variants WHERE product_id = $1 ORDER BY id FOR UPDATE', [req.params.id])
       : { rows: [] };
     const { rows: [saved] } = await client.query(
       `UPDATE products SET
@@ -317,9 +331,17 @@ router.put('/products/:id', asyncHandler(async (req, res) => {
     if (!saved) throw notFound();
     // Replace variants if provided
     if (Array.isArray(p.variants)) {
-      const incomingIds = new Set(p.variants.filter(v => v.id).map(v => v.id));
+      const sent = new Map(p.variants.filter(v => v.id).map(v => [v.id, v]));
+      const stock = new Map(existing.filter(e => sent.has(e.id)).map(e => [e.id, stockToSave(e.stock, sent.get(e.id))]));
+      const changed = existing.filter(e => stock.get(e.id) === null);
+      if (changed.length) {
+        const list = changed.map(e => `${sizeName(e)} from ${sent.get(e.id).stock_seen} to ${e.stock}`).join(', ');
+        throw new HttpError(409, `The stock changed while you were editing: ${list}. Nothing was saved.`, {
+          stock: Object.fromEntries(existing.map(e => [e.id, e.stock])),
+        });
+      }
       for (const e of existing) {
-        if (!incomingIds.has(e.id)) await removeSize(client, e);
+        if (!sent.has(e.id)) await removeSize(client, e);
       }
       for (const v of p.variants) {
         if (v.id) {
@@ -327,7 +349,7 @@ router.put('/products/:id', asyncHandler(async (req, res) => {
             `UPDATE product_variants
                 SET size = $1, color = $2, sku = $3, stock = $4, price_adjustment = $5
               WHERE id = $6 AND product_id = $7`,
-            [v.size || null, v.color || null, v.sku || null, Number(v.stock) || 0, Number(v.price_adjustment) || 0, v.id, req.params.id]
+            [v.size || null, v.color || null, v.sku || null, stock.get(v.id), Number(v.price_adjustment) || 0, v.id, req.params.id]
           );
         } else if (v.size || v.color || v.sku) {
           await client.query(
@@ -2423,9 +2445,10 @@ router.post(
     for (const { variant_id, delta } of adjustments) {
       try {
         if (!Number.isInteger(Number(delta))) throw badRequest('delta must be an integer');
-        const { rows: [v] } = await query('SELECT id, stock FROM product_variants WHERE id = $1', [variant_id]);
+        const { rows: [v] } = await query(
+          'UPDATE product_variants SET stock = GREATEST(0, stock + $1) WHERE id = $2 RETURNING id', [Number(delta), variant_id]
+        );
         if (!v) { failed.push({ id: variant_id, reason: 'Variant not found' }); continue; }
-        await query('UPDATE product_variants SET stock = $1 WHERE id = $2', [Math.max(0, v.stock + Number(delta)), variant_id]);
         succeeded.push(variant_id);
       } catch (err) { failed.push(bulkFailure(variant_id, err)); }
     }
@@ -2478,7 +2501,11 @@ router.post(
       if (!v) throw notFound('Variant not found');
       const stock_before = v.stock;
       const stock_after = stock_before + Number(delta);
-      if (stock_after < 0) throw badRequest(`Adjustment would result in negative stock (${stock_after})`);
+      if (stock_after < 0) {
+        throw badRequest(stock_before
+          ? `Only ${stock_before} in stock, so ${-delta} can't be taken off.`
+          : "It's sold out, so there's nothing to take off.");
+      }
       await client.query('UPDATE product_variants SET stock=$1 WHERE id=$2', [stock_after, variantId]);
       const { rows: [adj] } = await client.query(
         `INSERT INTO inventory_adjustments (variant_id, delta, reason, note, stock_before, stock_after, admin_id)

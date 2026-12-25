@@ -150,19 +150,27 @@ describe('things many people want', { skip }, () => {
     }
   }
 
-  test('an admin saves a product while somebody buys all its sizes', async () => {
-    const { productId, variantId } = await store.product();
-    const { rows } = await store.db.query(
-      'INSERT INTO product_variants (product_id, size, stock) SELECT $1, n, 10 FROM generate_series(36, 43) n RETURNING id', [productId],
-    );
-    const sizes = [variantId, ...rows.map((v) => v.id)];
-    // The form lists them the other way round.
-    const variants = sizes.toReversed().map((id) => ({ id, size: `Size ${id}`, stock: 10 }));
-    const save = () => store.admin('PUT', `/products/${productId}`, { name: 'Renamed', variants });
+  // The save starts at the same time, or once some of the sizes are taken.
+  for (const later of [0, 150]) {
+    test(`an admin saves a product ${later ? 'after' : 'as'} somebody starts to buy all its sizes`, async () => {
+      const { productId, variantId } = await store.product();
+      const { rows } = await store.db.query(
+        'INSERT INTO product_variants (product_id, size, stock) SELECT $1, n, 10 FROM generate_series(36, 43) n RETURNING id', [productId],
+      );
+      const sizes = [variantId, ...rows.map((v) => v.id)];
+      // The form lists them the other way round.
+      const variants = sizes.toReversed().map((id) => ({ id, size: `Size ${id}`, stock: 10, stock_seen: 10 }));
+      const save = async () => {
+        await wait(later);
+        return store.admin('PUT', `/products/${productId}`, { name: 'Renamed', variants });
+      };
 
-    const [saved, order] = await allAtOnce(save, await fillBag(sizes.map((id) => ({ variantId: id }))));
-    assert.deepEqual([saved.status, order.status], [200, 201], JSON.stringify([saved.body.error, order.body.error]));
-  });
+      const [saved, order] = await allAtOnce(save, await fillBag(sizes.map((id) => ({ variantId: id }))));
+      assert.deepEqual([saved.status, order.status], [200, 201], JSON.stringify([saved.body.error, order.body.error]));
+      const { rows: stock } = await store.db.query('SELECT DISTINCT stock FROM product_variants WHERE product_id = $1', [productId]);
+      assert.deepEqual(stock, [{ stock: 9 }]); // every size: one sold, none forgotten
+    });
+  }
 });
 
 test('twenty orders placed as the app starts do not wait for each other for good', { skip, timeout: 30_000 }, async () => {

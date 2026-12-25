@@ -214,6 +214,7 @@ The tests go through the real routes. Among them:
 - `checkout-rush.test.js`: many people buying the same things at once, also while a refund, a return, a late payment or saving a product changes the same stock
 - `admin-orders.test.js` and `admin-new-order.test.js`: every way an admin can change or place an order, what each gives back, and what the customer is told
 - `admin-delete.test.js`: which products, sizes and codes can be deleted, and what the admin is told about the others
+- `admin-stock.test.js`: stock changed by an admin while customers go on buying
 - `abandoned-cart.test.js`: who gets the email about a bag left behind, and that checkout accepts the code in it
 - `back-in-stock.test.js`: who is told that a size is back when an unpaid order frees it, once, without a shopper waiting for it
 - `emails-after-answering.test.js`: the emails nobody waits for still go out when Vercel pauses the app, and which sign-ins get one
