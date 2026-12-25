@@ -4,8 +4,7 @@
 // Each admin route claims its refund or cancellation in one short
 // transaction that locks the order row (lockOrder), so a second click, or a
 // refund of another kind at the same moment, waits and then sees the first.
-// Paystack is called only after the claim is committed, never while a lock
-// is held, and the claim is undone if Paystack refuses.
+// What goes back through Paystack is sent after that (paystackRefunds.js).
 //
 // Store credit and loyalty points spent on an order go back when the order
 // is cancelled unpaid or refunded in full, never on a partial refund. What
@@ -13,6 +12,7 @@
 // returned), so an order that expired, was reinstated by a late payment and
 // was then refunded returns its credit and points once.
 
+import { badRequest } from './helpers.js';
 import { getSettings } from './settingsCache.js';
 import { byStockOrder } from './stockOrder.js';
 
@@ -22,18 +22,85 @@ export async function lockOrder(client, orderId) {
   return order;
 }
 
-// What has been given back on an order so far, by any route: return refunds
-// (to card or store credit), manual refunds and a full refund. Every cap
-// counts all of them, so together they never come to more than was paid.
-export async function refundedSoFar(client, orderId) {
-  const { rows: [r] } = await client.query(
+// A refund through Paystack that hasn't gone through and waits for the store
+// (paystackRefunds.js), as a condition on its row in order_edits (e) and its
+// order (o). Before December 2026 every try left a row, without the `kind`: of
+// those it's the last one, for as long as the order's payment says so.
+export const REFUND_WAITS = `e.field = 'refund_failed' AND (e.after_value ? 'kind' OR (
+  o.payment_status = 'refund_failed' AND NOT EXISTS (
+    SELECT 1 FROM order_edits newer
+     WHERE newer.order_id = e.order_id AND newer.field = 'refund_failed' AND newer.id > e.id)))`;
+
+// What can still go back on an order: its total less what every kind of refund
+// has given back so far (returns, to card or store credit, manual refunds and a
+// full refund), so together they never come to more than was paid. A refund
+// through Paystack that's still being sent, or waits, has to be finished first.
+// The caller has the order locked.
+export async function leftToRefund(client, order) {
+  const { rows: [unfinished] } = await client.query(
+    `SELECT e.field FROM order_edits e JOIN orders o ON o.id = e.order_id
+      WHERE o.id = $1 AND (e.field = 'refunding' OR ${REFUND_WAITS}) ORDER BY e.id DESC LIMIT 1`,
+    [order.id]
+  );
+  if (unfinished?.field === 'refunding') throw badRequest('A refund on this order is still being sent. Give it a minute, then try again.');
+  if (unfinished) throw badRequest("A refund on this order hasn't gone through yet. Finish that one on the Today page first.");
+
+  const { rows: [back] } = await client.query(
     `SELECT COALESCE((SELECT SUM(refund_amount_ghs) FROM returns
                        WHERE order_id = $1 AND status = 'refunded'), 0)
           + COALESCE((SELECT SUM((after_value->>'amount')::numeric) FROM order_edits
                        WHERE order_id = $1 AND field IN ('manual_refund', 'refund')), 0) AS total`,
-    [orderId]
+    [order.id]
   );
-  return Number(r.total);
+  return +(Number(order.total) - Number(back.total)).toFixed(2);
+}
+
+// Puts `quantity` of a size back in stock, and in its stock history.
+async function restock(client, variantId, quantity, note, adminId) {
+  const { rows: [v] } = await client.query('SELECT stock FROM product_variants WHERE id = $1 FOR NO KEY UPDATE', [variantId]);
+  if (!v) return;
+  await client.query('UPDATE product_variants SET stock = $1 WHERE id = $2', [v.stock + quantity, variantId]);
+  await client.query(
+    `INSERT INTO inventory_adjustments (variant_id, delta, reason, note, stock_before, stock_after, admin_id)
+     VALUES ($1, $2, 'refund', $3, $4, $5, $6)`,
+    [variantId, quantity, note, v.stock, v.stock + quantity, adminId]
+  );
+}
+
+// A return's items go back in stock.
+export async function restockReturn(client, returnId, adminId) {
+  const { rows: items } = await client.query(
+    `SELECT ri.id, ri.variant_id, ri.quantity, r.rma_number FROM return_items ri JOIN returns r ON r.id = ri.return_id
+      WHERE ri.return_id = $1 ORDER BY ri.variant_id`,
+    [returnId]
+  );
+  for (const item of items) {
+    if (item.variant_id) await restock(client, item.variant_id, item.quantity, `Return refund — RMA ${item.rma_number}`, adminId);
+    await client.query('UPDATE return_items SET restocked = TRUE WHERE id = $1', [item.id]);
+  }
+}
+
+// What a whole order held goes back when it's refunded: its stock, pre-order
+// places, store credit and points. The customer comes after the stock, as at
+// checkout: they may be ordering the same things again right now.
+export async function giveOrderBack(client, order, adminId) {
+  // Pre-order items took a place, not stock. Units a refunded return already
+  // dealt with (restocked or not) are left out.
+  const { rows: items } = await client.query(
+    `SELECT oi.variant_id,
+            (oi.quantity - COALESCE((SELECT SUM(ri.quantity) FROM return_items ri
+                                       JOIN returns r ON r.id = ri.return_id
+                                      WHERE ri.order_item_id = oi.id AND r.status = 'refunded'), 0))::int AS quantity
+       FROM order_items oi WHERE oi.order_id = $1 AND NOT COALESCE(oi.is_preorder, FALSE)
+      ORDER BY oi.variant_id`,
+    [order.id]
+  );
+  for (const item of items) {
+    if (item.variant_id && item.quantity > 0) await restock(client, item.variant_id, item.quantity, `Refund on order ${order.order_number}`, adminId);
+  }
+  await rollbackPreorderCount(client, order.id);
+  await returnCreditSpent(client, order, 'refund');
+  await returnPointsRedeemed(client, order);
 }
 
 // Pre-order places the order took go back to the product.

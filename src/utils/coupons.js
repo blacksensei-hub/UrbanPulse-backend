@@ -43,7 +43,7 @@ export async function resolveCoupon(queryFn, coupon_code, { subtotal, shipping, 
     const { rows: earlier } = await queryFn.query(
       `SELECT DISTINCT user_id, email FROM orders
         WHERE (user_id = $1 OR ${startsLike('email', '$2')})
-          AND (payment_status IN ('paid', 'refunded')
+          AND (payment_status IN ('paid', 'refunded', 'refunding', 'refund_failed')
                OR (payment_method = 'cod' AND status <> 'cancelled'))`,
       [userId ?? null, email ? startOf(email) : null]
     );

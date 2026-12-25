@@ -12,7 +12,6 @@ import { adminLimiter } from '../utils/rateLimiter.js';
 import { logAdminAction } from '../utils/adminLog.js';
 import { sendEmail, emailInBackground, emailTemplates } from '../utils/email.js';
 import { sendSMS } from '../utils/sms.js';
-import { refundTransaction } from '../utils/paystackHelper.js';
 import { checkAndQualifyReferral, generateReferralCode } from '../utils/referral.js';
 import { accountOf, isEmail, storedAddress } from '../utils/emailAddress.js';
 import { renderTemplate } from '../utils/templateRenderer.js';
@@ -21,9 +20,10 @@ import { getSettings, invalidateSettings } from '../utils/settingsCache.js';
 import { runAbandonedCartJob } from '../jobs/abandonedCart.js';
 import { runLoyaltyExpireJob } from '../jobs/loyaltyExpire.js';
 import { awardPointsForOrder, clawbackPointsForOrder } from '../utils/loyalty.js';
-import { lockOrder, refundedSoFar, rollbackPreorderCount, returnCreditSpent, returnPointsRedeemed } from '../utils/refunds.js';
-import { refundPayment, startPayment } from '../utils/payments.js';
-import { ORDER_STATUSES, statusLabel, setOrderStatus, notifyOrderStatus } from '../utils/orderStatus.js';
+import { leftToRefund, lockOrder, REFUND_WAITS, restockReturn } from '../utils/refunds.js';
+import { startPayment } from '../utils/payments.js';
+import { claimRefund, refundedByHand, retryRefund, sendRefund } from '../utils/paystackRefunds.js';
+import { ORDER_STATUSES, statusLabel, isRefunded, setOrderStatus, notifyOrderStatus } from '../utils/orderStatus.js';
 import { variantsById, wholeQuantity, addOrderItem, changeOrderItems, totalsForItems } from '../utils/orderItems.js';
 import { byStockOrder } from '../utils/stockOrder.js';
 import { logger } from '../utils/logger.js';
@@ -847,7 +847,7 @@ router.put(
       let total = Number(total_override ?? before.total);
       if (items?.length) {
         // Its stock has gone back, so taking items off again would give it back twice.
-        if (before.status === 'cancelled' || before.payment_status === 'refunded') {
+        if (before.status === 'cancelled' || isRefunded(before)) {
           throw badRequest(`This order was ${before.status === 'cancelled' ? 'cancelled' : 'refunded'} and its stock put back, so its items can't change — place a new order instead`);
         }
         const changed = await changeOrderItems(client, before, items);
@@ -910,7 +910,11 @@ router.post(
   })
 );
 
-// ───────── Manual refund ─────────
+// ───────── Refunds ─────────
+// What goes back through Paystack is sent by utils/paystackRefunds.js. If it
+// can't tell the admin yet that it went through, it waits on the Today page.
+const refundWaits = ({ error }) => new HttpError(502, `Paystack: ${error.replace(/\.?$/, '.')} You'll find it on the Today page.`);
+
 router.post(
   '/orders/:id/manual-refund',
   body('amount_ghs').isFloat({ min: 0.01 }),
@@ -921,35 +925,27 @@ router.post(
     if (!errors.isEmpty()) throw badRequest('Validation', errors.array());
     const { amount_ghs, method, reason } = req.body;
     const orderId = Number(req.params.id);
+    const amount = Number(amount_ghs);
 
-    // Claimed first, with the order locked (utils/refunds.js): the cap counts
-    // refunds of every kind, and a second click waits here and then sees this one.
-    const { order, claimId } = await tx(async (client) => {
+    // With the order locked (utils/refunds.js): the cap counts refunds of every
+    // kind, and a second click waits here and then sees this one.
+    const refund = await tx(async (client) => {
       const order = await lockOrder(client, orderId);
       if (!order) throw notFound('Order not found');
-      const remaining = Number(order.total) - await refundedSoFar(client, orderId);
-      if (Number(amount_ghs) > remaining + 0.001) {
+      const remaining = await leftToRefund(client, order);
+      if (amount > remaining + 0.001) {
         throw badRequest(`Cannot refund ${amount_ghs} — only ${remaining.toFixed(2)} remaining`);
       }
-      if (method === 'paystack' && !order.paystack_reference) throw badRequest('No Paystack reference on this order');
-      if (method === 'store_credit' && !order.user_id) throw badRequest('No user account on this order — cannot issue store credit');
-      const { rows: [claim] } = await client.query(
-        'INSERT INTO order_edits (order_id, field, before_value, after_value, reason, admin_id) VALUES ($1,$2,$3,$4,$5,$6) RETURNING id',
-        [orderId, 'manual_refund', { amount: 0 }, { amount: Number(amount_ghs), method }, reason, req.user.id]
-      );
-      return { order, claimId: claim.id };
-    });
-
-    if (method === 'paystack') {
-      try {
-        await refundTransaction(order.paystack_reference, Number(amount_ghs));
-      } catch (err) {
-        await query('DELETE FROM order_edits WHERE id = $1', [claimId]);
-        throw err;
+      if (method === 'paystack') {
+        if (!order.paystack_reference) throw badRequest('No Paystack reference on this order');
+        return claimRefund(client, order, { kind: 'part', amount, method, reason, adminId: req.user.id });
       }
-    }
 
-    await tx(async (client) => {
+      if (method === 'store_credit' && !order.user_id) throw badRequest('No user account on this order — cannot issue store credit');
+      await client.query(
+        'INSERT INTO order_edits (order_id, field, before_value, after_value, reason, admin_id) VALUES ($1,$2,$3,$4,$5,$6)',
+        [orderId, 'manual_refund', { amount: 0 }, { amount, method }, reason, req.user.id]
+      );
       if (method === 'store_credit') {
         await client.query(
           'UPDATE users SET store_credit_ghs=store_credit_ghs+$1 WHERE id=$2',
@@ -961,10 +957,13 @@ router.post(
         );
       }
       await clawbackPointsForOrder(client, orderId);
+      return null;
     });
+    const result = refund ? await sendRefund(refund, { adminId: req.user.id, undo: () => {} }) : { sent: true };
 
     await logAdminAction(req.user.id, 'order.manual_refund',
-      { id: orderId, amount_ghs, method, reason }, req.ip);
+      { id: orderId, amount_ghs, method, reason, sent: result.sent }, req.ip);
+    if (!result.sent) throw refundWaits(result);
     res.json({ ok: true });
   })
 );
@@ -993,140 +992,48 @@ router.post('/orders/:id/refund', asyncHandler(async (req, res) => {
   // click waits and then finds it refunded. The amount is what's left after
   // any earlier refunds: Paystack refuses a whole-transaction refund once
   // part of it has gone back.
-  const { order, amount, claimId } = await tx(async (c) => {
+  const { order, refund } = await tx(async (c) => {
     const order = await lockOrder(c, req.params.id);
     if (!order) throw notFound("We couldn't find that order.");
     if (order.payment_status !== 'paid') throw badRequest('Order is not in paid status');
     if (!order.paystack_reference) throw badRequest("This order wasn't paid through Paystack — use Manual refund on its page instead");
-    const amount = +(Number(order.total) - await refundedSoFar(c, order.id)).toFixed(2);
+    const amount = await leftToRefund(c, order);
     if (amount <= 0) throw badRequest('This order has already been refunded in full');
-    await c.query(`UPDATE orders SET payment_status = 'refunded', status = 'refunded' WHERE id = $1`, [order.id]);
-    // Audit trail for the refunded amount, matching manual-refund's ledger pattern
-    // (orders has no dedicated refunded_at/amount column — order_status_history's
-    // timestamp below and this order_edits row together cover it).
-    const { rows: [claim] } = await c.query(
-      'INSERT INTO order_edits (order_id, field, before_value, after_value, reason, admin_id) VALUES ($1,$2,$3,$4,$5,$6) RETURNING id',
-      [order.id, 'refund', { amount: 0 }, { amount }, 'Full refund via admin Refund action', req.user.id]
-    );
-    return { order, amount, claimId: claim.id };
-  });
-
-  try {
-    await refundTransaction(order.paystack_reference, amount);
-  } catch (err) {
-    await tx(async (c) => {
-      await c.query('UPDATE orders SET payment_status = $1, status = $2 WHERE id = $3', [order.payment_status, order.status, order.id]);
-      await c.query('DELETE FROM order_edits WHERE id = $1', [claimId]);
+    await c.query(`UPDATE orders SET status = 'refunded' WHERE id = $1`, [order.id]);
+    const refund = await claimRefund(c, order, {
+      kind: 'whole', amount, reason: 'Full refund from the orders page', adminId: req.user.id,
     });
-    throw err;
-  }
-
-  let updated;
-  await tx(async (c) => {
-    await c.query(
-      'INSERT INTO order_status_history (order_id, status, note) VALUES ($1,$2,$3)',
-      [order.id, 'refunded', 'Refunded through Paystack']
-    );
-
-    // Restock: only non-preorder items actually decremented stock at order
-    // creation (preorder items incremented products.preorder_count instead,
-    // which rollbackPreorderCount below already reverses) — refunding a
-    // preorder item's variant stock here would inflate it incorrectly. Units
-    // a refunded return already dealt with (restocked or not) are left out.
-    const { rows: items } = await c.query(
-      `SELECT oi.variant_id, oi.is_preorder,
-              (oi.quantity - COALESCE((SELECT SUM(ri.quantity) FROM return_items ri
-                                         JOIN returns r ON r.id = ri.return_id
-                                        WHERE ri.order_item_id = oi.id AND r.status = 'refunded'), 0))::int AS quantity
-         FROM order_items oi WHERE oi.order_id = $1
-        ORDER BY oi.variant_id`,
-      [order.id]
-    );
-    for (const item of items) {
-      if (item.is_preorder || !item.variant_id || item.quantity <= 0) continue;
-      const { rows: [v] } = await c.query(
-        'SELECT stock FROM product_variants WHERE id = $1 FOR NO KEY UPDATE',
-        [item.variant_id]
-      );
-      if (!v) continue;
-      const stock_before = v.stock;
-      const stock_after = stock_before + item.quantity;
-      await c.query('UPDATE product_variants SET stock = $1 WHERE id = $2', [stock_after, item.variant_id]);
-      await c.query(
-        `INSERT INTO inventory_adjustments (variant_id, delta, reason, note, stock_before, stock_after, admin_id)
-         VALUES ($1,$2,$3,$4,$5,$6,$7)`,
-        [item.variant_id, item.quantity, 'refund', `Refund on order ${order.order_number}`, stock_before, stock_after, req.user.id]
-      );
-    }
-
-    // Roll back preorder_count for any preorder items in this order
-    await rollbackPreorderCount(c, order.id);
-    // The customer comes after the stock, as at checkout: they may be ordering
-    // the same things again right now.
-    await returnCreditSpent(c, order, 'refund');
-    await returnPointsRedeemed(c, order);
-    await clawbackPointsForOrder(c, order.id);
-
-    ({ rows: [updated] } = await c.query('SELECT * FROM orders WHERE id = $1', [order.id]));
+    return { order, refund };
+  });
+  const result = await sendRefund(refund, {
+    adminId: req.user.id,
+    undo: (c) => c.query('UPDATE orders SET payment_status = $1, status = $2 WHERE id = $3', [order.payment_status, order.status, order.id]),
   });
 
   await logAdminAction(req.user.id, 'order.refund',
-    { id: order.id, reference: order.paystack_reference, amount }, req.ip);
-
-  const email = order.email || order.shipping_address?.email;
-  if (email) {
-    // What went back now: less than the order's total after a part refund.
-    const message = emailTemplates.refunded({ ...updated, total: amount });
-    emailInBackground({ to: email, ...message }, 'Refund email failed', { orderId: order.id });
-  }
-
-  res.json(updated);
-}));
-
-// ── Payments to refund ──
-// A payment for a cancelled order whose automatic refund Paystack refused
-// (utils/payments.js refundPayment) waits on the Today page until it's retried
-// here or refunded by hand. Both claim it with the order locked, so it can't be
-// retried twice at once or marked done while a retry is under way.
-async function failedRefund(c, orderId) {
-  const order = await lockOrder(c, orderId);
-  if (!order) throw notFound("We couldn't find that order.");
-  if (order.payment_status !== 'refund_failed') throw badRequest('This order has no failed refund');
-  const { rows: [edit] } = await c.query(
-    `SELECT after_value FROM order_edits WHERE order_id = $1 AND field = 'refund_failed' ORDER BY id DESC LIMIT 1`,
-    [order.id]
-  );
-  return { order, amount: Number(edit.after_value.amount), reference: edit.after_value.reference };
-}
-
-router.post('/orders/:id/retry-refund', asyncHandler(async (req, res) => {
-  const { order, amount, reference } = await tx(async (c) => {
-    const failed = await failedRefund(c, req.params.id);
-    await c.query(`UPDATE orders SET payment_status = 'refunding' WHERE id = $1`, [failed.order.id]);
-    return failed;
-  });
-  const refunded = await refundPayment(order, reference, amount, { adminId: req.user.id });
-  await logAdminAction(req.user.id, 'order.refund_retry', { id: order.id, amount, refunded }, req.ip);
-  if (!refunded) return res.status(502).json({ error: 'Paystack refused the refund again. The reason is on the order.' });
+    { id: order.id, reference: order.paystack_reference, amount: result.amount, sent: result.sent }, req.ip);
+  if (!result.sent) throw refundWaits(result);
   const { rows: [updated] } = await query('SELECT * FROM orders WHERE id = $1', [order.id]);
   res.json(updated);
 }));
 
+// ── Payments to refund ──
+// A refund that hasn't gone through waits on the Today page until it's retried
+// here or done by hand. `refund_id` says which, as an order can have more than
+// one. Both claim it with the order locked, so it can't be retried twice at once
+// or marked done while a retry is under way.
+router.post('/orders/:id/retry-refund', asyncHandler(async (req, res) => {
+  const { sent, error, amount } = await retryRefund(req.params.id, req.body?.refund_id, req.user.id);
+  await logAdminAction(req.user.id, 'order.refund_retry', { id: Number(req.params.id), amount, refunded: sent }, req.ip);
+  if (!sent) throw new HttpError(502, `Paystack: ${error}`);
+  const { rows: [updated] } = await query('SELECT * FROM orders WHERE id = $1', [req.params.id]);
+  res.json(updated);
+}));
+
 router.post('/orders/:id/refund-done', asyncHandler(async (req, res) => {
-  const updated = await tx(async (c) => {
-    const { order, amount } = await failedRefund(c, req.params.id);
-    const { rows: [o] } = await c.query(`UPDATE orders SET payment_status = 'refunded' WHERE id = $1 RETURNING *`, [order.id]);
-    await c.query(
-      'INSERT INTO order_status_history (order_id, status, note) VALUES ($1, $2, $3)',
-      [order.id, 'refunded', 'Refunded directly by the store']
-    );
-    await c.query(
-      'INSERT INTO order_edits (order_id, field, before_value, after_value, reason, admin_id) VALUES ($1, $2, $3, $4, $5, $6)',
-      [order.id, 'refund', { amount: 0 }, { amount, method: 'by_hand' }, 'Refunded by hand after the automatic refund failed', req.user.id]
-    );
-    return o;
-  });
-  await logAdminAction(req.user.id, 'order.refund_by_hand', { id: updated.id }, req.ip);
+  await refundedByHand(req.params.id, req.body?.refund_id, req.user.id);
+  await logAdminAction(req.user.id, 'order.refund_by_hand', { id: Number(req.params.id) }, req.ip);
+  const { rows: [updated] } = await query('SELECT * FROM orders WHERE id = $1', [req.params.id]);
   res.json(updated);
 }));
 
@@ -1528,15 +1435,16 @@ router.post('/returns/:id/refund', asyncHandler(async (req, res) => {
   // Claimed first, with the order locked (utils/refunds.js): a second click
   // waits here and then finds the return refunded, and the cap counts
   // refunds of every kind on the order, this one's included.
-  const { ret, order } = await tx(async (c) => {
+  const { ret, refund } = await tx(async (c) => {
     const order = await lockOrder(c, found.order_id);
     const { rows: [ret] } = await c.query('SELECT * FROM returns WHERE id = $1', [req.params.id]);
     if (ret.status !== 'received')
       throw badRequest(`Cannot issue refund — current status is '${ret.status}'`);
-    const maxRefund = Number(order.total) - await refundedSoFar(c, order.id);
+    const maxRefund = await leftToRefund(c, order);
     if (amount > maxRefund + 0.001) // float tolerance
       throw badRequest(`Refund amount exceeds maximum of GH₵ ${maxRefund.toFixed(2)} for this order`);
-    if (ret.resolution === 'refund' && !PAID_IN_PERSON.includes(order.payment_method) && !order.paystack_reference)
+    const throughPaystack = ret.resolution === 'refund' && !PAID_IN_PERSON.includes(order.payment_method);
+    if (throughPaystack && !order.paystack_reference)
       throw badRequest('No Paystack reference found on this order');
     const claimed = await c.query(
       `UPDATE returns SET status = 'refunded', refunded_at = NOW(), refund_amount_ghs = $1
@@ -1544,54 +1452,14 @@ router.post('/returns/:id/refund', asyncHandler(async (req, res) => {
       [amount, ret.id]
     );
     if (!claimed.rows.length) throw badRequest('This return is already being refunded');
-    return { ret, order };
-  });
-
-  // Paystack after the claim is committed — never hold a pg lock during an external HTTP call
-  if (ret.resolution === 'refund' && !PAID_IN_PERSON.includes(order.payment_method)) {
-    try {
-      await refundTransaction(order.paystack_reference, amount);
-    } catch (err) {
-      await query(
-        `UPDATE returns SET status = 'received', refunded_at = NULL, refund_amount_ghs = NULL WHERE id = $1`,
-        [ret.id]
-      );
-      throw err;
-    }
-  }
-
-  const { rows: returnItems } = await query(
-    'SELECT * FROM return_items WHERE return_id = $1 ORDER BY variant_id',
-    [ret.id]
-  );
-
-  let updatedReturn;
-  await tx(async (c) => {
-    if (restock) {
-      for (const item of returnItems) {
-        if (item.variant_id) {
-          const { rows: [v] } = await c.query(
-            'SELECT stock FROM product_variants WHERE id = $1 FOR NO KEY UPDATE',
-            [item.variant_id]
-          );
-          if (v) {
-            const stock_before = v.stock;
-            const stock_after = stock_before + item.quantity;
-            await c.query('UPDATE product_variants SET stock = $1 WHERE id = $2', [stock_after, item.variant_id]);
-            await c.query(
-              `INSERT INTO inventory_adjustments (variant_id, delta, reason, note, stock_before, stock_after, admin_id)
-               VALUES ($1,$2,$3,$4,$5,$6,$7)`,
-              [item.variant_id, item.quantity, 'refund', `Return refund — RMA ${ret.rma_number}`, stock_before, stock_after, req.user.id]
-            );
-          }
-        }
-        await c.query(
-          'UPDATE return_items SET restocked = TRUE WHERE id = $1',
-          [item.id]
-        );
-      }
+    if (throughPaystack) {
+      const refund = await claimRefund(c, order, {
+        kind: 'return', amount, reason: `Return ${ret.rma_number}`, adminId: req.user.id, return_id: ret.id, restock: Boolean(restock),
+      });
+      return { ret, refund };
     }
 
+    if (restock) await restockReturn(c, ret.id, req.user.id);
     // After the stock, as at checkout.
     if (ret.resolution === 'store_credit') {
       await c.query(
@@ -1605,20 +1473,30 @@ router.post('/returns/:id/refund', asyncHandler(async (req, res) => {
       );
     }
     await clawbackPointsForOrder(c, ret.order_id);
-
-    ({ rows: [updatedReturn] } = await c.query('SELECT * FROM returns WHERE id = $1', [ret.id]));
+    return { ret };
   });
+  const result = refund ? await sendRefund(refund, {
+    adminId: req.user.id,
+    undo: (c) => c.query(
+      `UPDATE returns SET status = 'received', refunded_at = NULL, refund_amount_ghs = NULL WHERE id = $1`,
+      [ret.id]
+    ),
+  }) : { sent: true };
 
   await logAdminAction(
     req.user.id, 'return.refund',
-    { id: ret.id, rma: ret.rma_number, amount, restock: !!restock },
+    { id: ret.id, rma: ret.rma_number, amount, restock: !!restock, sent: result.sent },
     req.ip
   );
+  if (!result.sent) throw refundWaits(result);
 
-  const { rows: [customer] } = await query('SELECT email, name FROM users WHERE id = $1', [ret.user_id]);
-  if (customer?.email) {
-    emailInBackground({ to: customer.email, ...emailTemplates.returnRefunded(updatedReturn, amount) },
-      'Return-refunded email failed', { returnId: ret.id, rma: ret.rma_number });
+  const { rows: [updatedReturn] } = await query('SELECT * FROM returns WHERE id = $1', [ret.id]);
+  if (!refund) { // sendRefund tells the customer about its own
+    const { rows: [customer] } = await query('SELECT email, name FROM users WHERE id = $1', [ret.user_id]);
+    if (customer?.email) {
+      emailInBackground({ to: customer.email, ...emailTemplates.returnRefunded(updatedReturn, amount) },
+        'Return-refunded email failed', { returnId: ret.id, rma: ret.rma_number });
+    }
   }
 
   res.json(updatedReturn);
@@ -2096,22 +1974,21 @@ router.get('/today', asyncHandler(async (req, res) => {
                  AND o.created_at > c.updated_at
              )`),
 
-    // 11a. Payments to refund: Paystack refused the automatic refund of a
-    // payment for a cancelled order (oldest first, with the latest reason).
-    query(`SELECT o.id, o.order_number, COALESCE(u.name, o.email) AS customer_name,
+    // 11a. Payments to refund: refunds of any kind that haven't gone through
+    // (utils/paystackRefunds.js), oldest first, each with what it's for and
+    // what Paystack said.
+    query(`SELECT o.id, e.id AS refund_id, o.order_number, COALESCE(u.name, o.email) AS customer_name,
                   COALESCE(u.email, o.email) AS customer_email,
                   (e.after_value->>'amount')::numeric AS amount_ghs,
-                  e.after_value->>'error' AS error, e.created_at AS failed_at
-           FROM orders o
+                  e.reason, e.after_value->>'error' AS error, e.created_at AS failed_at
+           FROM order_edits e
+           JOIN orders o ON o.id = e.order_id
            LEFT JOIN users u ON u.id = o.user_id
-           JOIN LATERAL (SELECT after_value, created_at FROM order_edits
-                          WHERE order_id = o.id AND field = 'refund_failed'
-                          ORDER BY id DESC LIMIT 1) e ON true
-           WHERE o.payment_status = 'refund_failed'
+           WHERE ${REFUND_WAITS}
            ORDER BY e.created_at ASC LIMIT 10`),
 
     // 11b. Payments-to-refund count
-    query(`SELECT COUNT(*)::int AS v FROM orders WHERE payment_status = 'refund_failed'`),
+    query(`SELECT COUNT(*)::int AS v FROM order_edits e JOIN orders o ON o.id = e.order_id WHERE ${REFUND_WAITS}`),
   ]);
 
   res.json({

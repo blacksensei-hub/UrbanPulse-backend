@@ -13,6 +13,7 @@ import crypto from 'node:crypto';
 import { readFileSync } from 'node:fs';
 
 import { createTestDatabase, dropTestDatabase, skipReason } from './support/testdb.js';
+import { answerAboutRefunds, noRefunds } from './support/paystackRefunds.js';
 import { cookiesFrom } from './support/store.js';
 
 // false, not null: node:test treats `skip: null` as "skip".
@@ -36,7 +37,7 @@ Object.assign(process.env, {
 });
 
 // ── Paystack stand-in ────────────────────────────────────────────────
-const paystack = { tx: new Map(), refunds: [], asked: 0, down: false, silent: false, refuseRefund: null };
+const paystack = { tx: new Map(), asked: 0, down: false, silent: false, ...noRefunds() };
 const realFetch = globalThis.fetch;
 globalThis.fetch = async (url, options = {}) => {
   const u = String(url);
@@ -55,13 +56,8 @@ globalThis.fetch = async (url, options = {}) => {
       ? Response.json({ status: true, data })
       : Response.json({ status: false, message: 'Transaction reference not found' }, { status: 404 });
   }
-  if (u === 'https://api.paystack.co/refund') {
-    const body = JSON.parse(options.body);
-    await new Promise((resolve) => setTimeout(resolve, 60));
-    if (paystack.refuseRefund) return Response.json({ status: false, message: paystack.refuseRefund }, { status: 400 });
-    paystack.refunds.push({ transaction: body.transaction, amount: body.amount });
-    return Response.json({ status: true, data: { amount: body.amount, status: 'pending' } });
-  }
+  const aboutRefunds = await answerAboutRefunds(paystack, u, options, (reference) => paystack.tx.get(reference)?.amount);
+  if (aboutRefunds) return aboutRefunds;
   const { hostname } = new URL(u);
   if (hostname !== '127.0.0.1' && hostname !== 'localhost') throw new Error(`Unexpected outside call: ${u}`);
   return realFetch(url, options);
@@ -222,8 +218,7 @@ const lastNote = async (id) => (await db.query('SELECT status, note FROM order_s
 beforeEach(async () => {
   if (skip) return;
   paystack.tx.clear();
-  paystack.refunds.length = 0;
-  Object.assign(paystack, { asked: 0, down: false, silent: false, refuseRefund: null });
+  Object.assign(paystack, { asked: 0, down: false, silent: false, ...noRefunds() });
   // Only this test's orders count: earlier tests' leftovers are closed off.
   await db.query(`UPDATE orders SET status = 'cancelled' WHERE status NOT IN ('cancelled', 'refunded') AND payment_status <> 'paid'`);
   await db.query('DELETE FROM site_settings');
@@ -446,7 +441,7 @@ describe('an order left unpaid for 2 hours, once someone shops', { skip }, () =>
     });
   }
 
-  test('costs one query every 2 minutes when nothing is overdue, and no call to Paystack', async (t) => {
+  test('costs two small queries every 2 minutes when nothing is overdue, and no call to Paystack', async (t) => {
     const variantId = await product();
     await placeOrder({ variantId }); // unpaid, with time left
     const looks = [];
@@ -457,7 +452,7 @@ describe('an order left unpaid for 2 hours, once someone shops', { skip }, () =>
     });
     lookAgain();
     for (let i = 0; i < 5; i += 1) await stockShown(variantId);
-    assert.equal(looks.length, 1);
+    assert.equal(looks.length, 2); // the second, which nobody waits for, is for refunds left halfway
     assert.equal(paystack.asked, 0);
   });
 

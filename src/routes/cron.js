@@ -13,6 +13,7 @@ import crypto from 'crypto';
 import express from 'express';
 import { asyncHandler } from '../utils/helpers.js';
 import { runOrderExpiryJob } from '../jobs/orderExpiry.js';
+import { runStuckRefundsJob } from '../jobs/stuckRefunds.js';
 import { runAbandonedCartJob } from '../jobs/abandonedCart.js';
 import { runLoyaltyExpireJob } from '../jobs/loyaltyExpire.js';
 import { notifyBackInStock } from '../utils/stockAlerts.js';
@@ -38,12 +39,18 @@ function job(path, run) {
 // For days when nobody visits: while people shop, overdue orders are released
 // as they do (middleware/releaseOverdue.js). Then it tells everyone who is
 // still waiting for a size that's in stock, also when an order couldn't be
-// released, and also about earlier ones whose message couldn't be sent.
+// released, and also about earlier ones whose message couldn't be sent. Last,
+// it finishes the refunds that were left halfway. Each runs whatever happens to
+// the others, and the run fails if one of them did.
 job('/expire-orders', async () => {
   try {
     return await runOrderExpiryJob();
   } finally {
-    await notifyBackInStock();
+    try {
+      await notifyBackInStock();
+    } finally {
+      await runStuckRefundsJob();
+    }
   }
 });
 

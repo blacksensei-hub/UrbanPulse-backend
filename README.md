@@ -60,7 +60,7 @@ Put these in `.env`. Only the first group is needed to start; the rest switch fe
 | `SMS_API_KEY`, `SMS_SENDER_ID`, `SMS_BASE_URL` | Sending SMS through Arkesel. Without a key, SMS is off |
 | `GOOGLE_CLIENT_ID` | Google sign-in |
 | `BACKEND_URL` | The API's public address, used in unsubscribe links |
-| `ADMIN_EMAIL` | Where return requests and refunds Paystack refused are sent. Defaults to `SMTP_FROM` |
+| `ADMIN_EMAIL` | Where return requests and refunds that haven't gone through are sent. Defaults to `SMTP_FROM` |
 | `RETURN_ADDRESS` | The return address printed in return emails |
 | `ENABLE_CART_RECOVERY`, `ENABLE_LOYALTY_EXPIRY` | Set to `true` to run those daily jobs |
 | `CRON_SECRET` | Lets Vercel's timer, or a run by hand, start the daily jobs. A long random string; without it they refuse to run |
@@ -112,7 +112,7 @@ Vercel also runs three jobs once a day (`vercel.json`). Times are in UTC, which 
 | Job | When | What it does |
 |---|---|---|
 | `loyalty-expire` | 03:00 | Expires old loyalty points, if `ENABLE_LOYALTY_EXPIRY` is on |
-| `expire-orders` | 05:00 | Releases overdue orders on days when nobody visits, and tells anyone still waiting for a size that's in stock |
+| `expire-orders` | 05:00 | Releases overdue orders on days when nobody visits, tells anyone still waiting for a size that's in stock, and finishes refunds that were left halfway |
 | `abandoned-cart` | 10:00 | Emails customers about bags left for 3 to 72 hours, once each, with the newest discount code they can use, if `ENABLE_CART_RECOVERY` is on |
 
 To run one by hand on GitHub: Actions → run a scheduled job → Run workflow. It needs a repository secret named `CRON_SECRET`, with the same value as on Vercel.
@@ -193,6 +193,17 @@ The status menu, the bulk buttons, Edit order, Force status and the cash-on-deli
 
 New order and Edit order take and return stock the way checkout does (`src/utils/orderItems.js`). Edit order won't change what a paid order cost unless the new total is typed in, or the total of an unpaid order whose payment page is already open.
 
+## Refunds through Paystack
+
+A payment that came too late, a whole order, part of one or a return: whatever goes back through Paystack is sent the same way (`src/utils/paystackRefunds.js`).
+
+- **It's written down before Paystack is asked,** as a row in `order_edits` whose `field` says how far it got. If the server stops halfway, the refund is taken up again after 10 minutes, at the next shopper's visit or by the daily job (`src/jobs/stuckRefunds.js`).
+- **A refund that doesn't go through waits** in "Payments to refund" on the admin's Today page, and the store is emailed. Paystack may have refused it or given no answer. It can also say later that a refund failed, or that it needs the customer's account details: those messages (`refund.*`) come to the same webhook as payments.
+- **The same refund never goes out twice.** Paystack keeps a note of ours with each one. Before a retry, and whenever there was no answer, the API looks for that note among Paystack's refunds.
+- **One at a time:** an order's next refund has to wait until the last one has gone through, or an admin has marked it as refunded by hand.
+
+If Paystack refuses a refund an admin has just asked for, nothing has changed, and the admin gets the reason.
+
 ## Sending an email
 
 An email goes out once the change it's about is saved. There are two ways to send one (`src/utils/email.js`):
@@ -229,6 +240,7 @@ The tests go through the real routes. Among them:
 - `request-limits.test.js`: how many customers can use the store from one internet address, and when a script is stopped
 - `returns.test.js`: asking to return things, never more of them than were bought
 - `order-expiry.test.js` and `money-back.test.js`: releasing unpaid orders, and refunds of every kind
+- `stuck-refunds.test.js`: refunds Paystack doesn't answer or gives up on later, and those the server stopped in the middle of
 - `checkout-rush.test.js`: many people buying the same things at once, also while a refund, a return, a late payment, saving a product or importing a file changes the same stock
 - `admin-orders.test.js` and `admin-new-order.test.js`: every way an admin can change or place an order, what each gives back, and what the customer is told
 - `admin-delete.test.js`: which products, sizes and codes can be deleted, and what the admin is told about the others

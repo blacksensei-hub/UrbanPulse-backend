@@ -13,6 +13,7 @@ import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 
 import { createTestDatabase, dropTestDatabase, skipReason } from './support/testdb.js';
+import { answerAboutRefunds, givenBack, noRefunds } from './support/paystackRefunds.js';
 import { cookiesFrom } from './support/store.js';
 
 // false, not null: node:test treats `skip: null` as "skip".
@@ -34,9 +35,8 @@ Object.assign(process.env, {
 });
 
 // ── Paystack stand-in ────────────────────────────────────────────────
-const paystack = { charged: new Map(), refunds: [] };
-const refundedOn = (reference) =>
-  paystack.refunds.filter((r) => r.transaction === reference).reduce((sum, r) => sum + r.amount, 0);
+const paystack = { charged: new Map(), ...noRefunds() };
+const refundedOn = (reference) => givenBack(paystack, reference);
 const realFetch = globalThis.fetch;
 globalThis.fetch = async (url, options = {}) => {
   const u = String(url);
@@ -47,19 +47,8 @@ globalThis.fetch = async (url, options = {}) => {
       data: { authorization_url: `https://checkout.paystack.test/${body.reference}`, access_code: 'ac', reference: body.reference },
     });
   }
-  if (u === 'https://api.paystack.co/refund') {
-    const body = JSON.parse(options.body);
-    await new Promise((resolve) => setTimeout(resolve, 60));
-    const charged = paystack.charged.get(body.transaction);
-    if (charged == null) return Response.json({ status: false, message: 'Transaction not found' }, { status: 404 });
-    // No amount means the whole transaction, as with Paystack.
-    const amount = body.amount ?? charged;
-    if (refundedOn(body.transaction) + amount > charged) {
-      return Response.json({ status: false, message: 'Refund amount is more than the transaction amount' }, { status: 400 });
-    }
-    paystack.refunds.push({ transaction: body.transaction, amount });
-    return Response.json({ status: true, data: { amount, status: 'pending' } });
-  }
+  const aboutRefunds = await answerAboutRefunds(paystack, u, options, (reference) => paystack.charged.get(reference));
+  if (aboutRefunds) return aboutRefunds;
   const { hostname } = new URL(u);
   if (hostname !== '127.0.0.1' && hostname !== 'localhost') throw new Error(`Unexpected outside call: ${u}`);
   return realFetch(url, options);
@@ -237,7 +226,7 @@ const statuses = (results) => results.map((r) => r.status).sort();
 beforeEach(async () => {
   if (skip) return;
   paystack.charged.clear();
-  paystack.refunds.length = 0;
+  Object.assign(paystack, noRefunds());
   await db.query('DELETE FROM site_settings');
   for (const [key, value] of Object.entries({ tax_rate_percent: 12.5, shipping_standard_ghs: 30, free_shipping_threshold_ghs: 1000 })) {
     await db.query('INSERT INTO site_settings (key, value) VALUES ($1, $2::jsonb)', [key, JSON.stringify(value)]);

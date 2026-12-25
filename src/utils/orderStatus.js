@@ -19,10 +19,13 @@ export const ORDER_STATUSES = [
 // A status as people read it: "awaiting confirmation".
 export const statusLabel = (status) => String(status).replace(/_/g, ' ');
 
+// Whether the order's payment went back, or is on its way (paystackRefunds.js).
+export const isRefunded = (order) => ['refunded', 'refunding', 'refund_failed'].includes(order.payment_status);
+
 // Why an order can't move to `status`, or null when it can.
 function refusal(order, status) {
   const paid = order.payment_status === 'paid';
-  const refunded = order.payment_status === 'refunded';
+  const refunded = isRefunded(order);
   if (status === 'cancelled' && paid) return 'Cannot cancel a paid order — use Refund instead';
   // Cancelling gave the order's stock, credit and coupon use back, and so did
   // refunding it, so reopening it would sell stock it no longer holds.
