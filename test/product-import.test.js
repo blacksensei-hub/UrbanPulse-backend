@@ -2,9 +2,10 @@
 //
 // The admin's product CSV import, through the real route and a real
 // (throwaway) database: products and variants are created from the file, what
-// can't be saved says why, an exported file can be imported again, Excel's
-// "CSV UTF-8" files keep their first column, and a __proto__ header is just a
-// column.
+// can't be saved says why, an exported file can be imported again, what a file
+// leaves out stays as it is, Excel's "CSV UTF-8" files keep their first column,
+// and a __proto__ header is just a column. What an import does to the stock while
+// customers go on buying is in admin-stock.test.js.
 
 import { after, before, test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -180,6 +181,81 @@ test('a SKU added in the file goes to the size it belongs to', { skip }, async (
   await importCsv(`${HEADER}cap,Cap,50,Hats,CAP-M,M,Blue,5\n`); // then it's the SKU that counts
   const { rows } = await db.query('SELECT sku, size, color, stock FROM product_variants ORDER BY size');
   assert.deepEqual(rows, [{ sku: null, size: 'L', color: 'Red', stock: 3 }, { sku: 'CAP-M', size: 'M', color: 'Blue', stock: 5 }]);
+});
+
+// ── What a file leaves out, and which size a line means ──────────────
+// Every size there is, as "slug: size color sku stock".
+const sizes = async () => (await db.query(
+  `SELECT p.slug, v.size, v.color, v.sku, v.stock FROM products p JOIN product_variants v ON v.product_id = p.id ORDER BY p.slug, v.id`,
+)).rows.map(({ slug, ...v }) => `${slug}: ${Object.values(v).map((value) => value ?? '-').join(' ')}`);
+const product = (slug) => db.query('SELECT name, price, category FROM products WHERE slug = $1', [slug]).then(({ rows }) => rows[0]);
+
+test('what the file leaves out stays as it is', { skip }, async () => {
+  await db.query('TRUNCATE products, product_variants CASCADE');
+  await importCsv(`${HEADER}cap,Nice Cap,50,Hats,CAP-M,M,Red,3\n`);
+  // Columns that aren't there, and cells that are empty.
+  for (const file of ['slug,sku,stock\ncap,CAP-M,7\n', 'slug,name,price,sku,size,color,stock\ncap,,,,M,Red,\n', 'slug,price\ncap,\n']) {
+    assert.deepEqual((await importCsv(file)).body, { created: 0, updated: 1, skipped: [] }, file);
+    assert.deepEqual(await product('cap'), { name: 'Nice Cap', price: '50.00', category: 'Hats' }, file);
+    assert.deepEqual(await sizes(), ['cap: M Red CAP-M 7'], file);
+  }
+  // An empty category means none.
+  await importCsv('slug,category\ncap,\n');
+  assert.deepEqual(await product('cap'), { name: 'Nice Cap', price: '50.00', category: null });
+});
+
+test("a slug that isn't in the store makes a new product only with a price", { skip }, async () => {
+  await db.query('TRUNCATE products, product_variants CASCADE');
+  await importCsv(`${HEADER}cap,Cap,50,Hats,CAP-M,M,Red,3\n`);
+  assert.deepEqual((await importCsv('slug,sku,stock\ncapp,CAP-M,7\n')).body, {
+    created: 0, updated: 0, skipped: [{ slug: 'capp', reason: "There's no product with this slug yet, and a new one needs a price." }],
+  });
+  assert.equal(await product('capp'), undefined);
+  assert.deepEqual(await sizes(), ['cap: M Red CAP-M 3']);
+});
+
+test('an SKU that several sizes share leaves each of them as it is', { skip }, async () => {
+  await db.query('TRUNCATE products, product_variants CASCADE');
+  const file = `${HEADER}tee,Tee,50,Tops,TEE,S,Red,1\ntee,Tee,50,Tops,TEE,M,Red,2\n`;
+  for (const time of ['new', 'again']) {
+    await importCsv(file);
+    assert.deepEqual(await sizes(), ['tee: S Red TEE 1', 'tee: M Red TEE 2'], time);
+  }
+  // Also when only one had it until now.
+  await importCsv(`${HEADER}cap,Cap,50,Hats,CAP,S,Red,1\n`);
+  await importCsv(`${HEADER}cap,Cap,50,Hats,CAP,S,Red,1\ncap,Cap,50,Hats,CAP,M,Red,2\n`);
+  assert.deepEqual((await sizes()).slice(0, 2), ['cap: S Red CAP 1', 'cap: M Red CAP 2']);
+});
+
+test("a changed SKU doesn't add the size again", { skip }, async () => {
+  await db.query('TRUNCATE products, product_variants CASCADE');
+  await importCsv(`${HEADER}cap,Cap,50,Hats,CPA-M,M,Red,3\ncap,Cap,50,Hats,CAP-L,L,Red,4\n`);
+  await importCsv(`${HEADER}cap,Cap,50,Hats,CAP-M,M,Red,3\ncap,Cap,50,Hats,CAP-L,L,Red,4\n`);
+  assert.deepEqual(await sizes(), ['cap: M Red CAP-M 3', 'cap: L Red CAP-L 4']);
+  // Two SKUs in one size and color are two things, if the file has both.
+  await importCsv(`${HEADER}cap,Cap,50,Hats,CAP-M,M,Red,3\ncap,Cap,50,Hats,CAP-M2,M,Red,5\n`);
+  assert.deepEqual(await sizes(), ['cap: M Red CAP-M 3', 'cap: L Red CAP-L 4', 'cap: M Red CAP-M2 5']);
+});
+
+test('lines copied for a new product leave the first one its sizes', { skip }, async () => {
+  await db.query('TRUNCATE products, product_variants CASCADE');
+  await importCsv(`${HEADER}cap,Cap,50,Hats,CAP-M,M,Red,3\n`);
+  await importCsv(`${HEADER}cap,Cap,50,Hats,CAP-M,M,Red,3\nhat,Hat,60,Hats,CAP-M,M,Red,8\n`);
+  assert.deepEqual(await sizes(), ['cap: M Red CAP-M 3', 'hat: M Red CAP-M 8']);
+  // The new one can still be put right: its color, and then its SKU.
+  await importCsv(`${HEADER}cap,Cap,50,Hats,CAP-M,M,Red,3\nhat,Hat,60,Hats,CAP-M,M,Blue,8\n`);
+  await importCsv(`${HEADER}cap,Cap,50,Hats,CAP-M,M,Red,3\nhat,Hat,60,Hats,HAT-M,M,Blue,8\n`);
+  assert.deepEqual(await sizes(), ['cap: M Red CAP-M 3', 'hat: M Blue HAT-M 8']);
+});
+
+test('a product whose last line fails is left as it was', { skip }, async () => {
+  await db.query('TRUNCATE products, product_variants CASCADE');
+  await importCsv(`${HEADER}cap,Cap,50,Hats,CAP-M,M,Red,3\n`);
+  await db.query("ALTER TABLE product_variants ADD CONSTRAINT not_this_one CHECK (size <> 'XXL')");
+  const { body } = await importCsv(`${HEADER}cap,Cap,80,Hats,CAP-M,M,Red,9\ncap,Cap,80,Hats,CAP-XXL,XXL,Red,9\n`);
+  await db.query('ALTER TABLE product_variants DROP CONSTRAINT not_this_one');
+  assert.deepEqual(body, { created: 0, updated: 0, skipped: [{ slug: 'cap', reason: 'Something went wrong on our side. Please try again.' }] });
+  assert.deepEqual([(await product('cap')).price, ...await sizes()], ['50.00', 'cap: M Red CAP-M 3']);
 });
 
 // The upload limits, through the real route and the real multer.

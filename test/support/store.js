@@ -97,10 +97,11 @@ export async function openStore(name) {
   const base = `http://127.0.0.1:${server.address().port}`;
 
   async function call(method, path, { token, headers = {}, body } = {}) {
+    const isForm = body instanceof FormData;
     const res = await fetch(`${base}${path}`, {
       method,
-      headers: { 'content-type': 'application/json', ...(token ? { authorization: `Bearer ${token}` } : {}), ...headers },
-      body: body && JSON.stringify(body),
+      headers: { ...(!isForm && { 'content-type': 'application/json' }), ...(token ? { authorization: `Bearer ${token}` } : {}), ...headers },
+      body: isForm ? body : body && JSON.stringify(body),
     });
     const json = res.headers.get('content-type')?.includes('json');
     return { status: res.status, body: json ? await res.json() : Buffer.from(await res.arrayBuffer()), setCookies: res.headers.getSetCookie() };
@@ -132,6 +133,12 @@ export async function openStore(name) {
   const { id: adminId } = await one("INSERT INTO users (email, name, role) VALUES ('orders-admin@example.test', 'Efua Admin', 'admin') RETURNING id");
   const adminToken = signAccess({ id: adminId, role: 'admin' });
   const admin = (method, path, body) => call(method, `/api/admin${path}`, { token: adminToken, body });
+  const exportCsv = async () => (await admin('GET', '/products/export')).body.toString();
+  const importCsv = (text) => {
+    const form = new FormData();
+    form.append('file', new Blob([text], { type: 'text/csv' }), 'products.csv');
+    return admin('POST', '/products/import', form);
+  };
 
   // ── Fixtures ──
   let seq = 0;
@@ -225,7 +232,7 @@ export async function openStore(name) {
   }
 
   return {
-    db, one, call, browser, admin, adminId, adminToken, mail, sms, paystack,
+    db, one, call, browser, admin, adminId, adminToken, exportCsv, importCsv, mail, sms, paystack,
     product, customer, coupon, placeOrder, payOnPaystack, pay, paidOrder, makeOverdue, runExpiry,
     orderRow, lines, history, edits, stockOf, preorders, balances,
 

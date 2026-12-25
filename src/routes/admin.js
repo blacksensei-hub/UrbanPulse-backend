@@ -127,12 +127,12 @@ const removeSize = (client, size) => unlessUsed(
   (why) => `${sizeName(size)} ${why}, so it can't be removed. Nothing was saved. Reload the page and set its stock to 0 instead.`
 );
 
-// The stock a saved product form leaves a size with. The store goes on selling
-// while the form is open, so the form also sends the stock it showed
-// (`stock_seen`). A number nobody touched stays what it is now. One typed over a
-// number that has changed since isn't used: null. Except 0: no more to sell,
-// however many there are. A form that doesn't say what it showed gets what it
-// asks for.
+// The stock a product form or an imported file leaves a size with. The store goes
+// on selling while an admin works on it, so they also say what the stock was when
+// the admin got it (`stock_seen`). A number nobody touched stays what it is now.
+// One typed over a number that has changed since isn't used: null. Except 0: no
+// more to sell, however many there are. Without `stock_seen`, it's the number
+// that's asked for.
 function stockToSave(now, { stock, stock_seen: seen }) {
   const wanted = Number(stock) || 0;
   if (seen == null) return wanted;
@@ -304,7 +304,7 @@ router.put('/products/:id', asyncHandler(async (req, res) => {
   const product = await tx(async (client) => {
     // The sizes before the product, as orders take them (utils/stockOrder.js).
     const { rows: existing } = Array.isArray(p.variants)
-      ? await client.query('SELECT id, size, color, sku, stock FROM product_variants WHERE product_id = $1 ORDER BY id FOR UPDATE', [req.params.id])
+      ? await client.query('SELECT id, size, color, sku, stock FROM product_variants WHERE product_id = $1 ORDER BY id FOR NO KEY UPDATE', [req.params.id])
       : { rows: [] };
     const { rows: [saved] } = await client.query(
       `UPDATE products SET
@@ -426,9 +426,11 @@ function readImport(file) {
 
 // The longest text each column can hold, and the numbers.
 const IMPORT_TEXT = { slug: 255, name: 255, category: 100, sku: 100, size: 20, color: 50 };
+const PIECES = { pattern: /^\d+$/, max: 2147483647, like: '12' };
 const IMPORT_NUMBERS = {
   price: { pattern: /^(\d+\.?\d*|\.\d+)$/, max: 99999999.99, like: '1200 or 1200.50' },
-  stock: { pattern: /^\d+$/, max: 2147483647, like: '12' },
+  stock: PIECES,
+  stock_when_exported: PIECES,
 };
 // Refuses a line that can't be saved as it is, and says what's wrong with it.
 function checkImportLine({ row, number }) {
@@ -446,6 +448,79 @@ function checkImportLine({ row, number }) {
   }
 }
 
+// The size a line means. `lines` are the product's lines, `sizes` its sizes and
+// any others with an SKU on them, and `skus` counts each SKU in the whole file.
+function sizeOnLine(line, { lines, sizes, productId, skus }) {
+  const sameSku = (list) => list.filter(({ sku }) => line.sku && sku === line.sku);
+  const own = sizes.filter((s) => s.product_id === productId);
+  // The one with its SKU, unless several share it.
+  if (sameSku(own).length === 1 && sameSku(lines).length === 1) return sameSku(own)[0];
+  // One that moves here from another product. Copied lines leave it there.
+  if (!sameSku(own).length && sameSku(sizes).length === 1 && skus.get(line.sku) === 1) return sameSku(sizes)[0];
+  // The one in that size and color, unless another line has its SKU.
+  const same = (a, b) => (a ?? '').trim() === (b ?? '').trim();
+  return own.find((s) => same(s.size, line.size) && same(s.color, line.color)
+    && (!line.sku || !s.sku || s.sku === line.sku || !lines.some(({ sku }) => sku === s.sku)));
+}
+
+// Saves one product of the file with its sizes, or nothing of it. A column that
+// isn't in the file, and an empty name, price, SKU or stock, leave what's there.
+// Returns whether the product is new, and why a stock figure wasn't used.
+const importProduct = (slug, meta, lines, skus) => tx(async (client) => {
+  // The sizes before the product, as orders take them (utils/stockOrder.js).
+  const { rows: sizes } = await client.query(
+    `SELECT id, product_id, sku, size, color, stock FROM product_variants
+      WHERE product_id = (SELECT id FROM products WHERE slug = $1) OR sku = ANY($2::text[])
+      ORDER BY id FOR NO KEY UPDATE`,
+    [slug, lines.map((v) => v.sku).filter(Boolean)]
+  );
+  const { rows: [product] } = await client.query(
+    `INSERT INTO products (slug, name, description, price, category, images, tags, is_active)
+     VALUES ($1::text, COALESCE($2::text, $1::text), '', COALESCE($3::numeric, 0), $4, '{}', '{}', true)
+     ON CONFLICT (slug) DO UPDATE SET
+       name       = COALESCE($2::text, products.name),
+       price      = COALESCE($3::numeric, products.price),
+       category   = CASE WHEN $5 THEN EXCLUDED.category ELSE products.category END,
+       updated_at = NOW()
+     RETURNING id, (xmax = 0) AS inserted`,
+    [slug, meta.name || null, meta.price || null, normalizeCategory(meta.category), 'category' in meta]
+  );
+  if (product.inserted && !meta.price) {
+    throw badRequest("There's no product with this slug yet, and a new one needs a price.");
+  }
+
+  const notUsed = [];
+  for (const v of lines) {
+    const known = sizeOnLine(v, { lines, sizes, productId: product.id, skus });
+    const size = {
+      product_id: product.id,
+      sku: v.sku || known?.sku || null,
+      size: ('size' in v ? v.size : known?.size) || null,
+      color: ('color' in v ? v.color : known?.color) || null,
+    };
+    if (!known) {
+      const { rows: [added] } = await client.query(
+        `INSERT INTO product_variants (product_id, sku, size, color, stock) VALUES ($1,$2,$3,$4,$5)
+         RETURNING id, product_id, sku, size, color, stock`,
+        [...Object.values(size), Number(v.stock) || 0]
+      );
+      sizes.push(added);
+      continue;
+    }
+    const seen = v.stock_when_exported ? Number(v.stock_when_exported) : null;
+    const stock = v.stock ? stockToSave(known.stock, { stock: v.stock, stock_seen: seen }) : known.stock;
+    if (stock === null) {
+      notUsed.push(`${sizeName(known)}: the stock went from ${seen} to ${known.stock} after this file was exported, so your ${Number(v.stock)} wasn't used. Set it on the product's page. The rest of the product was saved.`);
+    }
+    await client.query(
+      'UPDATE product_variants SET product_id = $1, sku = $2, size = $3, color = $4, stock = $5 WHERE id = $6',
+      [...Object.values(size), stock ?? known.stock, known.id]
+    );
+    Object.assign(known, size); // for the next lines
+  }
+  return { isNew: product.inserted, notUsed };
+});
+
 router.post('/products/import', upload.single('file'), asyncHandler(async (req, res) => {
   if (!req.file) throw badRequest('No file provided');
 
@@ -453,8 +528,10 @@ router.post('/products/import', upload.single('file'), asyncHandler(async (req, 
   const skipped = [];
 
   const bySlug = new Map();
+  const skus = new Map();
   for (const line of readImport(req.file)) {
     const { row } = line;
+    if (row.sku) skus.set(row.sku, (skus.get(row.sku) ?? 0) + 1);
     const slug = row.slug || slugify(row.name ?? '', { lower: true, strict: true });
     if (!slug) {
       skipped.push({
@@ -473,36 +550,9 @@ router.post('/products/import', upload.single('file'), asyncHandler(async (req, 
     try {
       // All of the product's lines first, so none of it is saved if one can't be.
       lines.forEach(checkImportLine);
-      const { rows } = await query(
-        `INSERT INTO products (slug, name, description, price, category, images, tags, is_active)
-         VALUES ($1,$2,'',$3,$4,'{}','{}',true)
-         ON CONFLICT (slug) DO UPDATE SET
-           name       = EXCLUDED.name,
-           price      = EXCLUDED.price,
-           category   = EXCLUDED.category,
-           updated_at = NOW()
-         RETURNING id, (xmax = 0) AS inserted`,
-        [slug, meta.name || slug, parseFloat(meta.price) || 0, normalizeCategory(meta.category)]
-      );
-      const productId = rows[0].id;
-      rows[0].inserted ? created++ : updated++;
-
-      for (const v of variants) {
-        const values = [productId, v.sku || null, v.size || null, v.color || null, parseInt(v.stock) || 0];
-        // The one the line means: the one with its SKU, or else the product's own
-        // in that size and color. Without SKUs, importing an exported file would
-        // otherwise add every size again.
-        const { rows: [known] } = await query(
-          `SELECT id FROM product_variants
-            WHERE sku = $2 OR (product_id = $1 AND (sku IS NULL OR $2::text IS NULL)
-              AND size IS NOT DISTINCT FROM $3 AND color IS NOT DISTINCT FROM $4)
-            ORDER BY sku = $2 DESC NULLS LAST, id LIMIT 1`,
-          values.slice(0, 4)
-        );
-        await (known
-          ? query('UPDATE product_variants SET product_id = $1, sku = COALESCE($2, sku), size = $3, color = $4, stock = $5 WHERE id = $6', [...values, known.id])
-          : query('INSERT INTO product_variants (product_id, sku, size, color, stock) VALUES ($1,$2,$3,$4,$5)', values));
-      }
+      const { isNew, notUsed } = await importProduct(slug, meta, variants, skus);
+      isNew ? created++ : updated++;
+      for (const reason of notUsed) skipped.push({ slug, reason });
     } catch (err) {
       skipped.push({ slug, reason: bulkFailure(slug, err).reason });
     }
@@ -512,15 +562,16 @@ router.post('/products/import', upload.single('file'), asyncHandler(async (req, 
   res.json({ created, updated, skipped });
 }));
 
-// CSV export
+// CSV export. It has the stock twice, so that importing the file can tell which
+// numbers were changed in it, and what has sold since.
 router.get('/products/export', asyncHandler(async (_req, res) => {
   const { rows } = await query(
     `SELECT p.id, p.slug, p.name, p.price, p.category,
-            v.sku, v.size, v.color, v.stock
+            v.sku, v.size, v.color, v.stock, v.stock AS stock_when_exported
      FROM products p LEFT JOIN product_variants v ON v.product_id = p.id
      ORDER BY p.id, v.id`
   );
-  const headers = ['id','slug','name','price','category','sku','size','color','stock'];
+  const headers = ['id','slug','name','price','category','sku','size','color','stock','stock_when_exported'];
   const csv = [headers.join(',')];
   for (const r of rows) {
     csv.push(headers.map(h => `"${String(r[h] ?? '').replaceAll('"', '""')}"`).join(','));
@@ -994,7 +1045,7 @@ router.post('/orders/:id/refund', asyncHandler(async (req, res) => {
     for (const item of items) {
       if (item.is_preorder || !item.variant_id || item.quantity <= 0) continue;
       const { rows: [v] } = await c.query(
-        'SELECT stock FROM product_variants WHERE id = $1 FOR UPDATE',
+        'SELECT stock FROM product_variants WHERE id = $1 FOR NO KEY UPDATE',
         [item.variant_id]
       );
       if (!v) continue;
@@ -1520,7 +1571,7 @@ router.post('/returns/:id/refund', asyncHandler(async (req, res) => {
       for (const item of returnItems) {
         if (item.variant_id) {
           const { rows: [v] } = await c.query(
-            'SELECT stock FROM product_variants WHERE id = $1 FOR UPDATE',
+            'SELECT stock FROM product_variants WHERE id = $1 FOR NO KEY UPDATE',
             [item.variant_id]
           );
           if (v) {
@@ -2495,7 +2546,7 @@ router.post(
 
     const result = await tx(async (client) => {
       const { rows: [v] } = await client.query(
-        'SELECT id, stock FROM product_variants WHERE id=$1 FOR UPDATE',
+        'SELECT id, stock FROM product_variants WHERE id=$1 FOR NO KEY UPDATE',
         [variantId]
       );
       if (!v) throw notFound('Variant not found');

@@ -59,6 +59,29 @@ async function allAtOnce(...requests) {
   }
 }
 
+// Makes a request halfway through an order, which has taken the first of its
+// things and is about to write that down. Returns both answers.
+async function halfway(placeOrder, request) {
+  const gate = new pg.Client(process.env.DATABASE_URL);
+  await gate.connect();
+  await gate.query('BEGIN');
+  await gate.query('LOCK TABLE order_items IN SHARE MODE');
+  const waiting = async (n) => {
+    const { rows } = await store.db.query("SELECT 1 FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'");
+    if (rows.length < n) await wait(20).then(() => waiting(n));
+  };
+  try {
+    const order = placeOrder();
+    await waiting(1);
+    const other = request();
+    await waiting(2);
+    await gate.query('COMMIT');
+    return await Promise.all([other, order]);
+  } finally {
+    await gate.end();
+  }
+}
+
 describe('things many people want', { skip }, () => {
   test('everyone gets their order, whatever order their bags are in', async () => {
     const things = [
@@ -150,26 +173,50 @@ describe('things many people want', { skip }, () => {
     }
   }
 
-  // The save starts at the same time, or once some of the sizes are taken.
-  for (const later of [0, 150]) {
-    test(`an admin saves a product ${later ? 'after' : 'as'} somebody starts to buy all its sizes`, async () => {
-      const { productId, variantId } = await store.product();
-      const { rows } = await store.db.query(
-        'INSERT INTO product_variants (product_id, size, stock) SELECT $1, n, 10 FROM generate_series(36, 43) n RETURNING id', [productId],
-      );
-      const sizes = [variantId, ...rows.map((v) => v.id)];
-      // The form lists them the other way round.
-      const variants = sizes.toReversed().map((id) => ({ id, size: `Size ${id}`, stock: 10, stock_seen: 10 }));
-      const save = async () => {
-        await wait(later);
-        return store.admin('PUT', `/products/${productId}`, { name: 'Renamed', variants });
-      };
+  // These get what a return or a refund gives back from stock, and an order gets
+  // to them last, because they've gone on pre-order since.
+  for (const what of ['an order is refunded', 'a return is refunded']) {
+    test(`${what} halfway through an order, with one of its things on pre-order by now`, { timeout: 30_000 }, async () => {
+      const [preorder, a, b] = [await store.product({ preorder: { limit: 50 } }), await store.product(), await store.product()];
+      const { request, takes } = await MEANWHILE[what]([preorder, a, b], await store.customer());
+      await store.db.query('UPDATE products SET is_preorder = true WHERE id = $1', [a.productId]);
 
-      const [saved, order] = await allAtOnce(save, await fillBag(sizes.map((id) => ({ variantId: id }))));
-      assert.deepEqual([saved.status, order.status], [200, 201], JSON.stringify([saved.body.error, order.body.error]));
-      const { rows: stock } = await store.db.query('SELECT DISTINCT stock FROM product_variants WHERE product_id = $1', [productId]);
-      assert.deepEqual(stock, [{ stock: 9 }]); // every size: one sold, none forgotten
+      const [other, order] = await halfway(await fillBag([a, b]), request);
+      assert.deepEqual([other.status < 300, order.status], [true, 201], JSON.stringify([other.body, order.body]));
+      assert.deepEqual([await store.stockOf(a.variantId), await store.stockOf(b.variantId)], [10 - takes, 9 - takes]);
     });
+  }
+
+  // An admin changes a product with these sizes, listed the other way round.
+  // Each returns the request to make.
+  const CHANGES = {
+    'saves a product': async (productId, sizes) => {
+      const variants = sizes.toReversed().map((id) => ({ id, size: `Size ${id}`, stock: 10, stock_seen: 10 }));
+      return () => store.admin('PUT', `/products/${productId}`, { name: 'Renamed', variants });
+    },
+    'imports a file': async (productId) => {
+      const [columns, ...lines] = (await store.exportCsv()).split('\n');
+      const its = lines.filter((line) => line.startsWith(`"${productId}",`)).toReversed();
+      return () => store.importCsv([columns, ...its].join('\n'));
+    },
+  };
+  for (const [what, getReady] of Object.entries(CHANGES)) {
+    for (const preorder of [null, { limit: 50 }]) {
+      test(`an admin ${what} halfway through ${preorder ? 'a pre-order' : 'an order'} for all its sizes`, { timeout: 30_000 }, async () => {
+        const { productId, variantId } = await store.product({ preorder });
+        const { rows } = await store.db.query(
+          'INSERT INTO product_variants (product_id, size, stock) SELECT $1, n, 10 FROM generate_series(36, 43) n RETURNING id', [productId],
+        );
+        const sizes = [variantId, ...rows.map((v) => v.id)];
+        const change = await getReady(productId, sizes);
+
+        const [changed, order] = await halfway(await fillBag(sizes.map((id) => ({ variantId: id }))), change);
+        assert.deepEqual([changed.status, order.status], [200, 201], JSON.stringify([changed.body, order.body]));
+        const { rows: stock } = await store.db.query('SELECT DISTINCT stock FROM product_variants WHERE product_id = $1', [productId]);
+        // One of every size sold, and none forgotten. A pre-order doesn't take from the stock.
+        assert.deepEqual([stock, await store.preorders(productId)], preorder ? [[{ stock: 10 }], 9] : [[{ stock: 9 }], 0]);
+      });
+    }
   }
 });
 
