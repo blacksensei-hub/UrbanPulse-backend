@@ -54,7 +54,7 @@ function shopper(cookies) {
       return inBag(res);
     },
     order: async (body = {}) => {
-      const res = await call('POST', '/orders', { email: 'buyer@example.test', payment_method: 'cod', shipping_address: { name: 'Akosua Buyer', phone: '0244000111', line1: '1 High Street', city: 'Accra' }, ...body });
+      const res = await call('POST', '/orders', { email: 'buyer@example.test', payment_method: 'cod', shipping_address: { name: 'Akosua Buyer', phone: '0244000111', line1: '1 High Street', city: 'Accra', state: 'Greater Accra' }, ...body });
       assert.equal(res.status, 201, JSON.stringify(res.body));
       return res.body;
     },

@@ -1,5 +1,4 @@
 import express from 'express';
-import { body, validationResult } from 'express-validator';
 import { query, tx } from '../db/index.js';
 import { asyncHandler, badRequest, generateOrderNumber } from '../utils/helpers.js';
 import { optionalAuth, requireAuth, viewAsMiddleware, rejectViewAsWrites } from '../middleware/auth.js';
@@ -10,6 +9,7 @@ import { redeemPoints } from '../utils/loyalty.js';
 import { logger } from '../utils/logger.js';
 import { shippingFor, bundleDiscount, orderTotals } from '../utils/pricing.js';
 import { resolveCoupon } from '../utils/coupons.js';
+import { deliveryDetails } from '../utils/deliveryDetails.js';
 import { sameMailbox } from '../utils/emailAddress.js';
 import { addOrderItem } from '../utils/orderItems.js';
 import { openOrder, rememberOrder } from '../utils/orderAccess.js';
@@ -46,17 +46,11 @@ router.post(
   '/',
   optionalAuth,
   ...rejectViewAsWrites,
-  body('shipping_address').isObject(),
   asyncHandler(async (req, res) => {
-    const errors = validationResult(req);
-    if (!errors.isEmpty()) throw badRequest('Validation', errors.array());
-    const { shipping_address, coupon_code, email, shipping_method, payment_method: rawPM, apply_store_credit_ghs, apply_loyalty_points } = req.body;
+    const { coupon_code, shipping_method, payment_method: rawPM, apply_store_credit_ghs, apply_loyalty_points } = req.body;
     const payment_method = rawPM ?? 'paystack';
     if (!['paystack', 'cod'].includes(payment_method)) throw badRequest('Invalid payment_method');
-    if (payment_method === 'cod') {
-      const phone = shipping_address?.phone;
-      if (!phone) throw badRequest('Phone number is required for Cash on Delivery');
-    }
+    const { email, address: shipping_address } = deliveryDetails(req.body, req.user);
 
     // Resolve cart — prefer authed user's cart, fall back to session header
     let cart;
@@ -91,7 +85,7 @@ router.post(
       const cfg = await getSettings(c);
       // Delivery by region (utils/pricing.js); identical to the old flat
       // rule while region pricing is off.
-      const shipping = shippingFor({ subtotal, method: shipping_method, region: shipping_address?.state, settings: cfg });
+      const shipping = shippingFor({ subtotal, method: shipping_method, region: shipping_address.state, settings: cfg });
       // Bundle saving, applied before coupon/credit/points and recorded on
       // the order so receipts and emails show it as a discount.
       const bundle = bundleDiscount(items.rows, cfg);
@@ -111,7 +105,7 @@ router.post(
       let couponId = null;
       if (coupon_code) {
         const result = await resolveCoupon(c, coupon_code, {
-          subtotal, shipping, userId: req.user?.id ?? null, email: email ?? req.user?.email ?? null,
+          subtotal, shipping, userId: req.user?.id ?? null, email,
         });
         discount = result.discount;
         couponId = result.couponId;
@@ -156,7 +150,7 @@ router.post(
       const orderNumber = generateOrderNumber();
 
       const orderStatus = payment_method === 'cod' ? 'awaiting_confirmation' : 'pending';
-      const baseCols = [req.user?.id ?? null, email ?? req.user?.email ?? null,
+      const baseCols = [req.user?.id ?? null, email,
          orderNumber, subtotal, shipping, tax, total, shipping_address,
          payment_method, orderStatus];
       // The bundle columns are only written when a bundle applied, so an
@@ -177,7 +171,9 @@ router.post(
 
       // Auto-save this shipping address to the customer's address book, deduped on
       // line1+city+phone so re-using the same address across orders doesn't pile up
-      // duplicate rows. Guest checkouts (no req.user) have no address book to write to.
+      // duplicate rows. A saved one without a phone number or region gets this
+      // order's, or checkout would ask for them again every time. Guest checkouts
+      // (no req.user) have no address book to write to.
       // This is a side effect of order creation, not part of it — wrapped in its own
       // SAVEPOINT so a failure here (e.g. the addresses table missing) can be rolled back
       // in isolation and logged without poisoning the surrounding order transaction. A
@@ -185,19 +181,20 @@ router.post(
       // errors, every later statement on that same connection fails too ("current
       // transaction is aborted") until a ROLLBACK — a SAVEPOINT is the only way to recover
       // and let order creation continue normally after this fails.
-      if (req.user && shipping_address?.line1) {
+      if (req.user) {
         await c.query('SAVEPOINT address_save');
         try {
-          const { rows: existing } = await c.query(
-            `SELECT id FROM addresses
-              WHERE user_id = $1 AND lower(line1) = lower($2)
-                AND lower(COALESCE(city,'')) = lower(COALESCE($3,''))
-                AND lower(COALESCE(phone,'')) = lower(COALESCE($4,''))
-              LIMIT 1`,
-            [req.user.id, shipping_address.line1,
-             shipping_address.city ?? null, shipping_address.phone ?? null]
+          const { rowCount: known } = await c.query(
+            `UPDATE addresses
+                SET phone = $4::text, state = COALESCE(NULLIF(state, ''), $5), updated_at = NOW()
+              WHERE id = (SELECT id FROM addresses
+                           WHERE user_id = $1 AND lower(trim(line1)) = lower($2) AND lower(trim(city)) = lower($3)
+                             AND COALESCE(phone, '') IN ($4::text, '')
+                           ORDER BY COALESCE(phone, '') = '', id
+                           LIMIT 1)`,
+            [req.user.id, shipping_address.line1, shipping_address.city, shipping_address.phone, shipping_address.state]
           );
-          if (!existing[0]) {
+          if (!known) {
             const { rows: [{ count }] } = await c.query(
               'SELECT COUNT(*)::int AS count FROM addresses WHERE user_id = $1',
               [req.user.id]
@@ -205,10 +202,10 @@ router.post(
             await c.query(
               `INSERT INTO addresses (user_id, label, name, line1, line2, city, state, zip, country, phone, is_default)
                VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`,
-              [req.user.id, shipping_address.label ?? 'Home', shipping_address.name ?? '', shipping_address.line1,
-               shipping_address.line2 ?? null, shipping_address.city ?? null,
-               shipping_address.state ?? null, shipping_address.zip ?? null,
-               shipping_address.country ?? 'Ghana', shipping_address.phone ?? null, count === 0]
+              [req.user.id, shipping_address.label ?? 'Home', shipping_address.name, shipping_address.line1,
+               shipping_address.line2 ?? null, shipping_address.city,
+               shipping_address.state, shipping_address.zip ?? null,
+               shipping_address.country ?? 'Ghana', shipping_address.phone, count === 0]
             );
           }
         } catch (err) {

@@ -120,6 +120,12 @@ To run one by hand on GitHub: Actions → run a scheduled job → Run workflow. 
 - **A replaced refresh token counts for another half minute,** for requests on their way and for tabs that renew at the same moment (`src/utils/signIns.js`). Once a sign-in has ended, none of its tokens count.
 - **What a guest put in their bag comes along when they sign in** (`src/utils/bag.js`). Something in both bags is kept once, with the larger number.
 
+## What an order needs
+
+An email address, a name, an address, a town, a region and a phone number, however it's paid (`src/utils/deliveryDetails.js`). `POST /api/orders` takes nothing less, and says why in words for the customer. `details` names every field that's missing, so the checkout page can say it there. A signed-in customer who gives no email gets their account's.
+
+The address is saved in the customer's address book. If it's already there but lacks the region or phone number, those are filled in.
+
 ## Two-factor sign-in
 
 With it on, signing in takes the password or Google, and then a code: six digits from the authenticator app, or one of ten recovery codes (`src/routes/auth.js`).
@@ -206,6 +212,7 @@ npm test           # pricing checks, then the tests in test/
 
 The tests go through the real routes. Among them:
 - `checkout.test.js`: order totals, coupons, store credit, stock (including two customers buying the last unit at once), and the Paystack payment that marks an order paid
+- `delivery-details.test.js`: what checkout has to know before it takes an order, and what the address book keeps of it
 - `sign-in.test.js`: signing in with a password or Google, with and without two-factor sign-in, finding an account however its email address is written, how many wrong tries there are, what counts as being signed in, and what it takes to change how an account signs in or to delete it
 - `bag.test.js`: whose bag it is after a pause, when a sign-in has ended, and when a guest signs in
 - `order-access.test.js`: who can open an order, get its receipt, pay for it or return it, and coming back from Paystack
