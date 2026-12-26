@@ -9,7 +9,7 @@
 // A payment can arrive after its order was cancelled: the expiry job
 // (jobs/orderExpiry.js) releases orders left unpaid for 2 hours. Such an
 // order is reinstated if its stock and store credit are still there, and
-// otherwise the payment is refunded through Paystack. It's also refunded if
+// otherwise the payment is refunded (paystackRefunds.js). It's also refunded if
 // the customer ordered something else instead (replaceOrder.js).
 
 import { tx, query } from '../db/index.js';
@@ -19,9 +19,10 @@ import { logger } from './logger.js';
 import { checkAndQualifyReferral } from './referral.js';
 import { awardPointsForOrder } from './loyalty.js';
 import { getSettings } from './settingsCache.js';
-import { initializeTransaction, refundTransaction, verifyTransaction } from './paystackHelper.js';
+import { initializeTransaction, verifyTransaction } from './paystackHelper.js';
+import { claimRefund, claimWaitingRefund, LATE_REASON, sendRefund } from './paystackRefunds.js';
 import { badRequest } from './helpers.js';
-import { lastCancelNote, reinstateExpiredOrder, REPLACED_NOTE } from './refunds.js';
+import { reinstateExpiredOrder } from './refunds.js';
 
 /**
  * Opens the Paystack payment page for an order and saves its reference on it.
@@ -144,10 +145,20 @@ export async function orderJustPaid(reference, charge) {
  * marked it paid, otherwise null.
  */
 export async function confirmPayment(reference, charge) {
-  let toRefund = null;
+  let refund = null;
+  let again = false;
   const order = await tx(async (c) => {
     const found = await orderForCharge(c, reference, charge);
     if (!found || ['paid', 'refunded', 'refunding'].includes(found.payment_status)) return null;
+    if (found.payment_status === 'refund_failed') {
+      // Paystack reports the payment again: a chance to send it back after all.
+      // The refund an admin asked for is the admin's to retry.
+      if (found.status === 'cancelled') {
+        refund = await claimWaitingRefund(c, found.id);
+        again = true;
+      }
+      return null;
+    }
     if (!chargeCovers(found, charge)) {
       logger.warn('Paystack charge does not cover the order; not marking it paid', {
         orderId: found.id, reference, amount: charge?.amount, currency: charge?.currency, total: found.total,
@@ -159,8 +170,7 @@ export async function confirmPayment(reference, charge) {
       if (!(await reinstateExpiredOrder(c, found))) {
         // Claimed for a refund while the order is locked, so the webhook and
         // the customer's return can't both refund it.
-        await c.query(`UPDATE orders SET payment_status = 'refunding' WHERE id = $1`, [found.id]);
-        toRefund = found;
+        refund = await claimRefund(c, found, { kind: 'late', amount: Number(charge.amount) / 100, reference, reason: LATE_REASON });
         return null;
       }
       note = 'Paid after the order expired; its stock was still there, so it was reinstated';
@@ -193,77 +203,9 @@ export async function confirmPayment(reference, charge) {
     }
     return ord;
   });
-  if (toRefund) await refundPayment(toRefund, reference, Number(charge.amount) / 100);
+  if (refund) await sendRefund(refund, { again });
   if (order) await notifyPaid(order);
   return order;
-}
-
-/**
- * Gives a payment for a cancelled order back in full. The caller has claimed
- * it (payment_status 'refunding'). Returns true once refunded.
- *
- * If Paystack refuses, the money is still with the store, so the order is
- * marked 'refund_failed' with the amount, reference and Paystack's reason, the
- * store is emailed, and it waits in "Payments to refund" on the admin's Today
- * page: retry there, or refund the customer by hand and mark it done. A retry
- * of the webhook from Paystack tries again too. `adminId` is set when an
- * admin's retry made the attempt.
- *
- * The failure goes in the order's edit log, which only admins see, not its
- * status history: customers see that, and Paystack's reason can be about the
- * store's own account.
- */
-export async function refundPayment(order, reference, amount, { adminId = null } = {}) {
-  try {
-    await refundTransaction(reference, amount);
-  } catch (err) {
-    await tx(async (c) => {
-      await c.query(`UPDATE orders SET payment_status = 'refund_failed' WHERE id = $1`, [order.id]);
-      await c.query(
-        'INSERT INTO order_edits (order_id, field, before_value, after_value, reason, admin_id) VALUES ($1, $2, $3, $4, $5, $6)',
-        [order.id, 'refund_failed', {}, { amount, reference, error: err.message },
-          adminId ? 'Retried refund failed' : 'Automatic refund failed: paid after the order was cancelled', adminId]
-      );
-    });
-    logger.error('Refunding a payment for a cancelled order failed', { orderId: order.id, reference, amount, err: err.message });
-    // An admin's retry is answered on screen; only automatic failures email.
-    const staff = process.env.ADMIN_EMAIL || process.env.SMTP_FROM;
-    if (staff && !adminId) {
-      await sendEmail({ to: staff, ...emailTemplates.refundFailed({ order_number: order.order_number, amount, reference, error: err.message }) })
-        .catch((e) => logger.error('Refund-needed staff email failed', { orderId: order.id, err: e.message }));
-    }
-    return false;
-  }
-  await tx(async (c) => {
-    await c.query(`UPDATE orders SET payment_status = 'refunded' WHERE id = $1`, [order.id]);
-    await c.query(
-      'INSERT INTO order_status_history (order_id, status, note) VALUES ($1, $2, $3)',
-      [order.id, 'refunded', adminId
-        ? 'Refunded through Paystack'
-        : 'Paid after the order was cancelled; refunded through Paystack']
-    );
-    await c.query(
-      'INSERT INTO order_edits (order_id, field, before_value, after_value, reason, admin_id) VALUES ($1, $2, $3, $4, $5, $6)',
-      [order.id, 'refund', { amount: 0 }, { amount },
-        adminId ? 'Refund retried after the automatic refund failed' : 'Automatic refund: paid after the order was cancelled', adminId]
-    );
-  });
-  logger.warn('Refunded a payment for a cancelled order', { orderId: order.id, reference, amount });
-  const email = order.email || order.shipping_address?.email;
-  if (email) {
-    const why = await whySentBack(order.id).catch(() => ''); // the email can do without it
-    await sendEmail({ to: email, ...emailTemplates.refunded({ ...order, total: amount }, why) })
-      .catch((err) => logger.error('Late-payment refund email failed', { orderId: order.id, err: err.message }));
-  }
-  return true;
-}
-
-// Why the payment for a cancelled order went back, for the customer's email.
-async function whySentBack(orderId) {
-  const note = await lastCancelNote({ query }, orderId);
-  return note?.startsWith(REPLACED_NOTE)
-    ? "You placed a newer order instead of this one, so we've sent this payment back. The newer order is paid for separately."
-    : "This payment arrived after the order was cancelled, so we've sent it back.";
 }
 
 // Confirmation email and SMS, and referral credit. Awaited, not left

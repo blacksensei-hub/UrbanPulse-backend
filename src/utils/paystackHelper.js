@@ -74,26 +74,54 @@ export function verifyWebhookSignature(rawBody, signature) {
 }
 
 /**
- * Refund a Paystack transaction by reference.
- * Amount is optional — omit for a full refund.
+ * Refund part or all of a Paystack transaction. If Paystack refuses, it throws
+ * an HttpError with its reason. Any other error means there's no telling
+ * whether it took the refund: it didn't answer within `timeoutMs`, or not
+ * sensibly. `note` is ours, to find the refund by afterwards (findRefunds).
  * Docs: https://paystack.com/docs/api/refund/#create
  */
-export async function refundTransaction(reference, amount = null) {
-  const body = { transaction: reference };
-  if (amount != null) body.amount = Math.round(Number(amount) * 100); // GHS → pesewas
+export async function refundTransaction({ reference, amount, note, timeoutMs }) {
   const res = await fetch(`${PAYSTACK_API}/refund`, {
     method: 'POST',
     headers: {
       Authorization: `Bearer ${secret()}`,
       'Content-Type': 'application/json',
     },
-    body: JSON.stringify(body),
+    body: JSON.stringify({
+      transaction: reference,
+      amount: Math.round(Number(amount) * 100), // GHS → pesewas
+      merchant_note: note,
+    }),
+    signal: AbortSignal.timeout(timeoutMs),
   });
   const data = await res.json();
+  if (res.status >= 500) throw new Error(data?.message || `Paystack refund failed (${res.status})`);
   // Paystack's reason ("Refund declined: insufficient balance") is for the
   // admin who asked, so it goes back as a 502 rather than a hidden crash.
   if (!res.ok || !data.status) {
     throw new HttpError(502, data?.message || `Paystack refund failed (${res.status})`);
   }
   return data.data;
+}
+
+const REFUNDS_PER_PAGE = 100;
+
+/**
+ * The refunds made with `note` since `from`, as Paystack has them now. Gives up
+ * after `timeoutMs`, however many pages there are.
+ * Docs: https://paystack.com/docs/api/refund/#list
+ */
+export async function findRefunds(note, { from, timeoutMs }) {
+  const signal = AbortSignal.timeout(timeoutMs);
+  const found = [];
+  for (let page = 1; ; page += 1) {
+    const params = new URLSearchParams({ perPage: REFUNDS_PER_PAGE, page, from: from.toISOString() });
+    const res = await fetch(`${PAYSTACK_API}/refund?${params}`, { headers: { Authorization: `Bearer ${secret()}` }, signal });
+    const data = await res.json();
+    if (!res.ok || !data.status) {
+      throw new Error(data?.message || `Paystack refund list failed (${res.status})`);
+    }
+    found.push(...data.data.filter((refund) => refund.merchant_note === note));
+    if (data.data.length < REFUNDS_PER_PAGE) return found;
+  }
 }

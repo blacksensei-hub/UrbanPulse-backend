@@ -2,6 +2,7 @@ import express from 'express';
 import { verifyWebhookSignature } from '../utils/paystackHelper.js';
 import { logger } from '../utils/logger.js';
 import { confirmPayment } from '../utils/payments.js';
+import { refundNotice } from '../utils/paystackRefunds.js';
 
 const router = express.Router();
 
@@ -36,6 +37,9 @@ router.post('/paystack', async (req, res) => {
     if (event?.event === 'charge.success' && event?.data?.reference) {
       await confirmPayment(event.data.reference, event.data);
     }
+    // How a refund is getting on, such as refund.failed (utils/paystackRefunds.js).
+    const [, refundStatus] = String(event?.event).match(/^refund\.(.+)$/) ?? [];
+    if (refundStatus && event.data?.transaction_reference) await refundNotice(refundStatus, event.data);
   } catch (err) {
     logger.error('Paystack webhook handling error', {
       event: event?.event,

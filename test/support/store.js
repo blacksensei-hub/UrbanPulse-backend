@@ -3,14 +3,15 @@
 // The store as an admin works on it, for a test file: the real routes on a
 // throwaway database, with stand-ins for what's outside it. Paystack makes
 // payment links (or refuses to), one for a reference, says how a payment stands
-// (unless it's down) and accepts refunds, and the mail server and the SMS service
-// keep what they were asked to send.
+// (unless it's down) and takes refunds (paystackRefunds.js), and the mail server
+// and the SMS service keep what they were asked to send.
 
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 
 import { createTestDatabase, dropTestDatabase } from './testdb.js';
 import { mailbox } from './mailbox.js';
+import { answerAboutRefunds, givenBack, noRefunds } from './paystackRefunds.js';
 import { onVercel } from './vercel.js';
 
 const SECRET = 'sk_test_local_only';
@@ -43,7 +44,7 @@ export async function openStore(name) {
     FRONTEND_URL: 'http://localhost:5173',
   });
 
-  const paystack = { links: [], refuseLink: null, charges: new Map(), down: false, refunds: [] };
+  const paystack = { links: [], refuseLink: null, charges: new Map(), down: false, ...noRefunds() };
   const sms = { sent: [] };
   const realFetch = globalThis.fetch;
   globalThis.fetch = async (url, options = {}) => {
@@ -59,20 +60,17 @@ export async function openStore(name) {
     if (u.startsWith('https://api.paystack.co/transaction/verify/')) {
       if (paystack.down) return Response.json({ status: false, message: 'Service unavailable' }, { status: 503 });
       const reference = decodeURIComponent(u.split('/').pop());
-      return Response.json({ status: true, data: paystack.charges.get(reference) ?? { status: 'abandoned', reference } });
+      const charge = paystack.charges.get(reference);
+      const reversed = charge && givenBack(paystack, reference) >= charge.amount;
+      return Response.json({ status: true, data: { status: 'abandoned', reference, ...charge, ...(reversed && { status: 'reversed' }) } });
     }
     if (u === SMS_URL) {
       const { recipients, message } = JSON.parse(options.body);
       sms.sent.push({ to: recipients[0], message });
       return Response.json({ status: 'success' });
     }
-    if (u === 'https://api.paystack.co/refund') {
-      const { transaction, amount } = JSON.parse(options.body);
-      paystack.refunds.push({ transaction, amount });
-      const charge = paystack.charges.get(transaction);
-      if (charge && amount >= charge.amount) charge.status = 'reversed';
-      return Response.json({ status: true, data: { status: 'pending' } });
-    }
+    const aboutRefunds = await answerAboutRefunds(paystack, u, options, (reference) => paystack.charges.get(reference)?.amount);
+    if (aboutRefunds) return aboutRefunds;
     if (new URL(u).hostname !== '127.0.0.1') throw new Error(`Unexpected outside call: ${u}`);
     return realFetch(url, options);
   };
@@ -207,9 +205,9 @@ export async function openStore(name) {
     return paid;
   }
 
-  // The same, and Paystack's webhook arrives.
-  async function pay(order) {
-    const raw = JSON.stringify({ event: 'charge.success', data: await payOnPaystack(order) });
+  // Paystack's webhook tells the store about something.
+  async function paystackSays(event, data) {
+    const raw = JSON.stringify({ event, data });
     const res = await fetch(`${base}/api/webhooks/paystack`, {
       method: 'POST',
       headers: { 'content-type': 'application/json', 'x-paystack-signature': crypto.createHmac('sha512', SECRET).update(raw).digest('hex') },
@@ -217,6 +215,8 @@ export async function openStore(name) {
     });
     assert.equal(res.status, 200);
   }
+  // The customer pays, and it does.
+  const pay = async (order) => paystackSays('charge.success', await payOnPaystack(order));
   async function paidOrder(options) {
     const order = await placeOrder({ payment_method: 'paystack', ...options });
     await pay(order);
@@ -244,14 +244,14 @@ export async function openStore(name) {
 
   return {
     db, one, call, browser, admin, adminId, adminToken, exportCsv, importCsv, mail, sms, paystack,
-    product, customer, coupon, placeOrder, payOnPaystack, pay, paidOrder, makeOverdue, runExpiry,
+    product, customer, coupon, placeOrder, payOnPaystack, paystackSays, pay, paidOrder, makeOverdue, runExpiry,
     orderRow, lines, history, edits, stockOf, preorders, balances,
 
     // Before each test: nothing sent yet, and the store's usual prices.
     async fresh(settings = {}) {
       mail.reset();
       sms.sent.length = 0;
-      Object.assign(paystack, { links: [], refuseLink: null, charges: new Map(), down: false, refunds: [] });
+      Object.assign(paystack, { links: [], refuseLink: null, charges: new Map(), down: false, ...noRefunds() });
       for (const ip of ['127.0.0.1', '::ffff:127.0.0.1']) await adminLimiter.resetKey(ip);
       await db.query('DELETE FROM site_settings');
       for (const [key, value] of Object.entries({ tax_rate_percent: 12.5, shipping_standard_ghs: 30, free_shipping_threshold_ghs: 1000, ...settings })) {
