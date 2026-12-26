@@ -239,6 +239,7 @@ The tests go through the real routes. Among them:
 - `sign-in.test.js`: signing in with a password or Google, with and without two-factor sign-in, finding an account however its email address is written, how many wrong tries there are, what counts as being signed in, and what it takes to change how an account signs in or to delete it
 - `bag.test.js`: whose bag it is after a pause, when a sign-in has ended, and when a guest signs in, and how many of something fit in it
 - `order-access.test.js`: who can open an order, get its receipt, pay for it or return it, and coming back from Paystack
+- `receipt.test.js`: the finished PDF, read back page by page, from one thing bought to dozens
 - `lost-answer.test.js`: pressing the button again, or loading the page again, after the connection dropped while an order was being placed
 - `request-limits.test.js`: how many customers can use the store from one internet address, and when a script is stopped
 - `returns.test.js`: asking to return things, never more of them than were bought

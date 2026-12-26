@@ -49,7 +49,10 @@ export async function generateReceiptPDF(order, items, user, { cameOff = [] } = 
     email:   settings.support_email    || BUSINESS_DEFAULTS.email,
   };
   return new Promise((resolve, reject) => {
-    const doc    = new PDFDocument({ size: 'A4', margin: 50 });
+    // PDFKit starts a new page for any text below the bottom margin, also for
+    // every line of the footer. So there's no margin, and a page ends where this
+    // file says. The pages are kept until it's known how many there are.
+    const doc    = new PDFDocument({ size: 'A4', margins: { top: 50, left: 50, right: 50, bottom: 0 }, bufferPages: true });
     const chunks = [];
     doc.on('data', c  => chunks.push(c));
     doc.on('end',  () => resolve(Buffer.concat(chunks)));
@@ -59,19 +62,29 @@ export async function generateReceiptPDF(order, items, user, { cameOff = [] } = 
     doc.registerFont('Sans', FONT_REGULAR);
     doc.registerFont('Sans-Bold', FONT_BOLD);
 
-    // ── Wordmark ──────────────────────────────────────────────────────────────
-    doc.font('Sans-Bold').fontSize(20).fillColor(TEXT)
-       .text('urban', 50, 52, { continued: true });
-    doc.fillColor(ACCENT).text('pulse');
+    // Text that may be too long for one row. The rows are `pitch` points apart.
+    function rowsOf(text, size, width, pitch) {
+      const options = { width, lineGap: pitch - doc.font('Sans').fontSize(size).currentLineHeight(true) };
+      return {
+        height: doc.heightOfString(text, options),
+        draw: (x, y, color) => doc.font('Sans').fontSize(size).fillColor(color).text(text, x, y, options),
+      };
+    }
 
-    // ── "RECEIPT" eyebrow + order number (right-aligned) ─────────────────────
-    doc.font('Sans').fontSize(8).fillColor(MUTED)
-       .text('RECEIPT', 50, 52, { align: 'right', width: 495 });
-    doc.font('Courier-Bold').fontSize(11).fillColor(TEXT)
-       .text(order.order_number, 50, 63, { align: 'right', width: 495 });
+    // ── Top of every page: wordmark, "RECEIPT" and the order number ───────────
+    function pageTop() {
+      doc.font('Sans-Bold').fontSize(20).fillColor(TEXT)
+         .text('urban', 50, 52, { continued: true });
+      doc.fillColor(ACCENT).text('pulse');
 
-    // ── Header divider ────────────────────────────────────────────────────────
-    doc.moveTo(50, 90).lineTo(545, 90).strokeColor(BORDER).lineWidth(1).stroke();
+      doc.font('Sans').fontSize(8).fillColor(MUTED)
+         .text('RECEIPT', 50, 52, { align: 'right', width: 495 });
+      doc.font('Courier-Bold').fontSize(11).fillColor(TEXT)
+         .text(order.order_number, 50, 63, { align: 'right', width: 495 });
+
+      doc.moveTo(50, 90).lineTo(545, 90).strokeColor(BORDER).lineWidth(1).stroke();
+    }
+    pageTop();
 
     // ── From / Bill-to blocks ─────────────────────────────────────────────────
     const rawAddr = order.shipping_address;
@@ -88,21 +101,16 @@ export async function generateReceiptPDF(order, items, user, { cameOff = [] } = 
     ].filter(Boolean);
 
     const IY = 104;
-    doc.font('Sans-Bold').fontSize(8).fillColor(MUTED).text('FROM', 50, IY);
-    doc.font('Sans').fontSize(9).fillColor(MUTED)
-       .text(BUSINESS.name,    50, IY + 13)
-       .text(BUSINESS.address, 50, IY + 25)
-       .text(BUSINESS.email,   50, IY + 37);
+    const from   = rowsOf([BUSINESS.name, BUSINESS.address, BUSINESS.email].join('\n'), 9, 240, 12);
+    const billTo = rowsOf([customerName, customerEmail, ...addrLines].filter(Boolean).join('\n'), 9, 235, 12);
 
+    doc.font('Sans-Bold').fontSize(8).fillColor(MUTED).text('FROM', 50, IY);
+    from.draw(50, IY + 13, MUTED);
     doc.font('Sans-Bold').fontSize(8).fillColor(MUTED).text('BILL TO', 310, IY);
-    doc.font('Sans').fontSize(9).fillColor(MUTED)
-       .text(customerName,  310, IY + 13)
-       .text(customerEmail, 310, IY + 25);
-    let ay = IY + 37;
-    for (const line of addrLines) { doc.text(line, 310, ay); ay += 12; }
+    billTo.draw(310, IY + 13, MUTED);
 
     // ── Order meta row ────────────────────────────────────────────────────────
-    const MY = Math.max(ay, IY + 55) + 12;
+    const MY = IY + Math.max(13 + from.height, 13 + billTo.height, 55) + 12;
     doc.moveTo(50, MY).lineTo(545, MY).strokeColor(BORDER).lineWidth(0.5).stroke();
 
     const orderDate    = new Date(order.created_at).toLocaleDateString('en-GB', {
@@ -118,36 +126,49 @@ export async function generateReceiptPDF(order, items, user, { cameOff = [] } = 
        );
 
     // ── Line items table ──────────────────────────────────────────────────────
-    const TY  = MY + 32;
     const COL = { item: 50, qty: 340, unit: 390, total: 470 };
 
-    doc.font('Sans-Bold').fontSize(8).fillColor(MUTED);
-    doc.text('ITEM',  COL.item,  TY);
-    doc.text('QTY',   COL.qty,   TY);
-    doc.text('UNIT',  COL.unit,  TY);
-    doc.text('TOTAL', COL.total, TY);
-    doc.moveTo(50, TY + 14).lineTo(545, TY + 14).strokeColor(BORDER).lineWidth(0.5).stroke();
+    // Returns where the first item goes.
+    function tableHead(y) {
+      doc.font('Sans-Bold').fontSize(8).fillColor(MUTED);
+      doc.text('ITEM',  COL.item,  y);
+      doc.text('QTY',   COL.qty,   y);
+      doc.text('UNIT',  COL.unit,  y);
+      doc.text('TOTAL', COL.total, y);
+      doc.moveTo(50, y + 14).lineTo(545, y + 14).strokeColor(BORDER).lineWidth(0.5).stroke();
+      return y + 22;
+    }
 
-    let ry = TY + 22;
-    for (const it of items) {
+    // Where the footer starts. Its last line ends half an inch from the edge of
+    // the paper, for printers that can't get closer.
+    const FY = doc.page.height - 80;
+
+    // An item that doesn't fit above the footer starts the next page. The last
+    // one takes the totals with it, so they're never on a page by themselves.
+    const totalsHeight = 18 + 14 * (3 + cameOff.length) + 8 + 18;
+    let ry = tableHead(MY + 32);
+    for (const [i, it] of items.entries()) {
       const lineTotal   = Number(it.unit_price) * it.quantity;
       const variantRaw  = (it.variant_description || '').trim().replace(/^\/+|\/+$/g, '').trim();
-      const hasVariant  = variantRaw.length > 0;
+      const name        = rowsOf(it.product_name, 9, 275, 12);
+      const variant     = variantRaw && rowsOf(variantRaw, 8, 275, 10);
+      const height      = name.height + (variant ? variant.height : 0) + 8;
 
-      doc.font('Sans').fontSize(9).fillColor(TEXT)
-         .text(it.product_name, COL.item, ry, { width: 275 });
-
-      if (hasVariant) {
-        doc.font('Sans').fontSize(8).fillColor(MUTED)
-           .text(variantRaw, COL.item, ry + 12, { width: 275 });
+      if (ry + height + (i === items.length - 1 ? totalsHeight : 0) > FY) {
+        doc.addPage();
+        pageTop();
+        ry = tableHead(IY);
       }
+
+      name.draw(COL.item, ry, TEXT);
+      if (variant) variant.draw(COL.item, ry + name.height, MUTED);
 
       doc.font('Sans').fontSize(9).fillColor(TEXT)
          .text(String(it.quantity),        COL.qty,   ry)
          .text(formatGHS(it.unit_price),   COL.unit,  ry)
          .text(formatGHS(lineTotal),       COL.total, ry);
 
-      ry += hasVariant ? 30 : 20;
+      ry += height;
     }
 
     // ── Totals block ──────────────────────────────────────────────────────────
@@ -158,7 +179,7 @@ export async function generateReceiptPDF(order, items, user, { cameOff = [] } = 
     const tax      = Number(order.tax);
     const total    = Number(order.total);
 
-    const TX = 360, VX = 470;
+    const TX = 360;
     let ty = ry + 18;
 
     function totRow(label, value, bold = false) {
@@ -166,7 +187,7 @@ export async function generateReceiptPDF(order, items, user, { cameOff = [] } = 
          .fontSize(bold ? 10 : 9)
          .fillColor(bold ? TEXT : MUTED)
          .text(label, TX, ty)
-         .text(value, VX, ty, { align: 'right', width: 75 });
+         .text(value, TX, ty, { align: 'right', width: 185 });
       ty += bold ? 18 : 14;
     }
 
@@ -179,16 +200,20 @@ export async function generateReceiptPDF(order, items, user, { cameOff = [] } = 
     ty += 8;
     totRow('Total', formatGHS(total), true);
 
-    // ── Footer ────────────────────────────────────────────────────────────────
-    const FY = doc.page.height - 70;
-    doc.moveTo(50, FY).lineTo(545, FY).strokeColor(BORDER).lineWidth(0.5).stroke();
-    doc.font('Sans').fontSize(8.5).fillColor(MUTED)
-       .text('Thank you for shopping with UrbanPulse.',
-             50, FY + 10, { align: 'center', width: 495 })
-       .text(`Returns accepted within 30 days — see ${siteHost()}/returns-policy`,
-             50, FY + 22, { align: 'center', width: 495 })
-       .text(BUSINESS.email,
-             50, FY + 34, { align: 'center', width: 495 });
+    // ── Footer of every page ──────────────────────────────────────────────────
+    const { count } = doc.bufferedPageRange();
+    for (let page = 0; page < count; page += 1) {
+      doc.switchToPage(page);
+      doc.moveTo(50, FY).lineTo(545, FY).strokeColor(BORDER).lineWidth(0.5).stroke();
+      doc.font('Sans').fontSize(8.5).fillColor(MUTED)
+         .text('Thank you for shopping with UrbanPulse.',
+               50, FY + 10, { align: 'center', width: 495 })
+         .text(`Returns accepted within 30 days — see ${siteHost()}/returns-policy`,
+               50, FY + 22, { align: 'center', width: 495 })
+         .text(BUSINESS.email,
+               50, FY + 34, { align: 'center', width: 495 });
+      if (count > 1) doc.text(`Page ${page + 1} of ${count}`, 50, FY + 10, { align: 'right', width: 495 });
+    }
 
     doc.end();
   });
