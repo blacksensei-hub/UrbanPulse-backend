@@ -9,12 +9,13 @@ import { redeemPoints } from '../utils/loyalty.js';
 import { logger } from '../utils/logger.js';
 import { shippingFor, bundleDiscount, orderTotals } from '../utils/pricing.js';
 import { resolveCoupon } from '../utils/coupons.js';
-import { creditAndPoints, hasLess } from '../utils/creditAndPoints.js';
+import { creditAndPoints, hasLess, paidWith, whatCameOff } from '../utils/creditAndPoints.js';
 import { deliveryDetails } from '../utils/deliveryDetails.js';
 import { sameMailbox } from '../utils/emailAddress.js';
 import { addOrderItem } from '../utils/orderItems.js';
 import { openOrder, rememberOrder } from '../utils/orderAccess.js';
 import { attemptId, newAttempt, placedBefore } from '../utils/orderAttempt.js';
+import { markPaid, notifyPaidInBackground } from '../utils/payments.js';
 import { attemptLimiter, lookupLimiter } from '../utils/rateLimiter.js';
 import { orderToReplace, replaceOrder, unpaidOrder } from '../utils/replaceOrder.js';
 import { byStockOrder } from '../utils/stockOrder.js';
@@ -217,7 +218,12 @@ router.post(
       });
       const { tax, credit: creditApplied, points: pointsRedeemed, total } = totals;
 
-      const orderStatus = payment_method === 'cod' ? 'awaiting_confirmation' : 'pending';
+      // Store credit, points or a discount can cover all of it. That order has no
+      // payment to wait for and no cash to collect, so it isn't cash on delivery
+      // whatever was chosen, and it's paid as soon as it's placed, below.
+      const nothingToPay = total === 0;
+      const isCOD = payment_method === 'cod' && !nothingToPay;
+      const orderStatus = isCOD ? 'awaiting_confirmation' : 'pending';
       const columns = {
         ...(attempt && { id: attempt }), // otherwise the table gives it one
         user_id: req.user?.id ?? null,
@@ -228,7 +234,7 @@ router.post(
         tax,
         total,
         shipping_address,
-        payment_method,
+        payment_method: isCOD ? 'cod' : 'paystack',
         status: orderStatus,
         // The bundle columns are only written when a bundle applied, so an
         // order never depends on them while bundles are unused.
@@ -243,7 +249,7 @@ router.post(
 
       for (const it of items.rows.sort(byStockOrder)) await addOrderItem(c, orderId, it);
 
-      if (payment_method === 'cod') {
+      if (isCOD) {
         await c.query(
           'INSERT INTO order_status_history (order_id, status, note) VALUES ($1,$2,$3)',
           [orderId, 'awaiting_confirmation', "Cash on delivery. We'll call or WhatsApp you to confirm."]
@@ -289,16 +295,19 @@ router.post(
       }
 
       // Clear the cart so users don't reorder by accident — but only for COD,
-      // where order creation IS the commitment. A Paystack order's things stay
-      // in the cart until it's paid (confirmPayment in utils/payments.js), so a
-      // customer who comes back from the payment page still has them.
-      if (payment_method === 'cod') {
+      // where order creation IS the commitment, and with nothing to pay. A
+      // Paystack order's things stay in the cart until it's paid (confirmPayment
+      // in utils/payments.js), so a customer who comes back from the payment page
+      // still has them.
+      if (isCOD || nothingToPay) {
         await c.query('DELETE FROM cart_items WHERE cart_id = $1', [cart_id]);
       }
 
-      return o.rows[0];
+      if (!nothingToPay) return o.rows[0];
+      return markPaid(c, o.rows[0], { note: paidWith({ credit: creditApplied, points: pointsRedeemed }) });
     });
 
+    if (order.payment_status === 'paid' && !order.already_placed) notifyPaidInBackground(order);
     rememberOrder(req, res, order);
     const response = order.payment_method === 'cod'
       ? { ...order, awaiting_confirmation: true }
@@ -391,12 +400,7 @@ router.get('/:id/receipt.pdf', optionalAuth, asyncHandler(async (req, res) => {
     'SELECT * FROM order_items WHERE order_id = $1 ORDER BY id',
     [order.id]
   );
-  const { rows: couponRows } = await query(
-    'SELECT discount_amount FROM order_coupons WHERE order_id = $1 LIMIT 1',
-    [order.id]
-  );
-  const couponDiscount = (couponRows[0] ? Number(couponRows[0].discount_amount) : 0)
-    + Number(order.bundle_discount_ghs || 0);
+  const cameOff = await whatCameOff({ query }, order);
 
   let user = null;
   if (order.user_id) {
@@ -407,7 +411,7 @@ router.get('/:id/receipt.pdf', optionalAuth, asyncHandler(async (req, res) => {
     user = u ?? null;
   }
 
-  const buffer = await generateReceiptPDF(order, items, user, { couponDiscount });
+  const buffer = await generateReceiptPDF(order, items, user, { cameOff });
 
   res.set({
     'Content-Type': 'application/pdf',

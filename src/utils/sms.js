@@ -39,7 +39,9 @@ export async function sendSMS({ to, message }) {
 }
 
 export const smsTemplates = {
-  paid:       (o) => `UrbanPulse: Payment confirmed for order ${o.order_number}. Total: GH₵ ${Number(o.total).toFixed(2)}. Thank you!`,
+  paid:       (o) => (Number(o.total) > 0
+    ? `UrbanPulse: Payment confirmed for order ${o.order_number}. Total: GH₵ ${Number(o.total).toFixed(2)}. Thank you!`
+    : `UrbanPulse: Order ${o.order_number} is confirmed, with nothing left to pay. Thank you!`),
   processing: (o) => `UrbanPulse: Order ${o.order_number} is being prepared and will ship soon.`,
   shipped:    (o) => `UrbanPulse: Order ${o.order_number} has shipped! Check your email for tracking info.`,
   delivered:  (o) => `UrbanPulse: Order ${o.order_number} has been delivered. Enjoy your purchase!`,

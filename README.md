@@ -105,6 +105,7 @@ Placing an order takes its stock, store credit, points and coupon use straight a
 - **Ordering again before paying** puts the new order in the unpaid one's place (`src/utils/replaceOrder.js`), for customers whose payment page didn't open, or who came back from it to change something. The checkout names the last order in `replaces`. The stock, credit, points and code it held go to the new order, all in one step, so nobody waits behind their own order. Paystack is asked first here too: if the last order was paid after all, no other is placed. If it's still being paid, the customer is told, and can go on anyway: a payment for a replaced order is refunded.
 - **Pressing the button again when no answer came** gives the order that's already there (`src/utils/orderAttempt.js`). The checkout asks for an order id first (`POST /api/orders/attempts`), places the order with it, and keeps that id until it knows what came of it. So if the connection drops in between, nothing is ordered twice, and a page that was loaded again can ask what happened.
 - **The bag keeps what was ordered until it's paid,** and Cancel on Paystack's page leads back to the checkout.
+- **An order with nothing left to pay is paid as soon as it's placed**, whichever way to pay was chosen: store credit, points or a code covered all of it. Less than 10 pesewas counts as nothing, because Paystack doesn't take that little (`LEAST_PAYMENT_GHS` in `src/utils/pricing.js`).
 - **People waiting for a size** that comes free this way are told, by email or SMS, just as when an admin restocks it (`src/utils/stockAlerts.js`). The shopper's request doesn't wait for that. A message that can't be sent is tried again after the next change, at the latest by the daily job.
 
 Vercel also runs three jobs once a day (`vercel.json`). Times are in UTC, which is Ghana time, and on Vercel's free plan a job starts at any minute within its hour.
@@ -189,6 +190,7 @@ The status menu, the bulk buttons, Edit order, Force status and the cash-on-deli
 
 - **Cancelling an unpaid order gives back what it took**, once: stock, store credit, points and the coupon use. A paid order is refunded instead.
 - **A cancelled or refunded order can't be reopened**, because its stock has gone back.
+- **A refund gives back what was paid** (`src/utils/refunds.js`): money as money, or as store credit if the admin chooses, and store credit and points only to the customer's account. Returns, manual refunds and a refund of the whole order together never come to more than was paid.
 - **The customer is told once the change is saved**, by email and SMS, when an order is being prepared, shipped or delivered.
 
 New order and Edit order take and return stock the way checkout does (`src/utils/orderItems.js`). Edit order won't change what a paid order cost unless the new total is typed in, or the total of an unpaid order whose payment page is already open.
@@ -232,6 +234,7 @@ The tests go through the real routes. Among them:
 - `checkout.test.js`: order totals, coupons, store credit, stock (including two customers buying the last unit at once), and the Paystack payment that marks an order paid
 - `order-again.test.js`: ordering again before the last order is paid: what the new order takes over, a payment that was already on its way, and what stays in the bag
 - `credit-and-points.test.js`: store credit and points that were spent after the checkout page opened, or by two orders at the same moment
+- `nothing-to-pay.test.js`: orders that store credit, points or a code cover completely, and how what they were paid with goes back
 - `delivery-details.test.js`: what checkout has to know before it takes an order, and what the address book keeps of it
 - `sign-in.test.js`: signing in with a password or Google, with and without two-factor sign-in, finding an account however its email address is written, how many wrong tries there are, what counts as being signed in, and what it takes to change how an account signs in or to delete it
 - `bag.test.js`: whose bag it is after a pause, when a sign-in has ended, and when a guest signs in, and how many of something fit in it

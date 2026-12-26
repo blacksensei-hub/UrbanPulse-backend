@@ -12,6 +12,8 @@ const REASON_LABELS = {
   referred_reward: 'Welcome credit',
   spent_on_order:  'Applied to order',
   refund:          'Credit refunded',
+  manual_refund:   'Refund',
+  order_cancelled: 'Back from a cancelled order',
 };
 
 // GET /api/referrals/lookup/:code  — public, no PII beyond first name

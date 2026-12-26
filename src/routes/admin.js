@@ -17,10 +17,11 @@ import { accountOf, isEmail, storedAddress } from '../utils/emailAddress.js';
 import { renderTemplate } from '../utils/templateRenderer.js';
 import crypto from 'crypto';
 import { getSettings, invalidateSettings } from '../utils/settingsCache.js';
+import { whatCameOff } from '../utils/creditAndPoints.js';
 import { runAbandonedCartJob } from '../jobs/abandonedCart.js';
 import { runLoyaltyExpireJob } from '../jobs/loyaltyExpire.js';
 import { awardPointsForOrder, clawbackPointsForOrder } from '../utils/loyalty.js';
-import { leftToRefund, lockOrder, REFUND_WAITS, restockReturn } from '../utils/refunds.js';
+import { leftToRefund, lockOrder, REFUND_WAITS, refundWithoutMoney, restockReturn } from '../utils/refunds.js';
 import { startPayment } from '../utils/payments.js';
 import { claimRefund, refundedByHand, retryRefund, sendRefund } from '../utils/paystackRefunds.js';
 import { ORDER_STATUSES, statusLabel, isRefunded, setOrderStatus, notifyOrderStatus } from '../utils/orderStatus.js';
@@ -632,7 +633,7 @@ router.get('/orders/:id', asyncHandler(async (req, res) => {
     ),
   ]);
 
-  res.json({ ...order, items, status_history: history, edits });
+  res.json({ ...order, items, status_history: history, edits, came_off: await whatCameOff({ query }, order) });
 }));
 
 // What's wrong with a form, in the words of its first problem.
@@ -915,6 +916,10 @@ router.post(
 // can't tell the admin yet that it went through, it waits on the Today page.
 const refundWaits = ({ error }) => new HttpError(502, `Paystack: ${error.replace(/\.?$/, '.')} You'll find it on the Today page.`);
 
+// Money can only go back as far as an order was paid in money. If the rest was
+// paid with store credit or points, this says `how` to give that back.
+const restIsCredit = ({ money, all }, how) => (all > money ? `. ${cedis(all - money)} was paid with store credit or points: ${how}` : '');
+
 router.post(
   '/orders/:id/manual-refund',
   body('amount_ghs').isFloat({ min: 0.01 }),
@@ -932,9 +937,11 @@ router.post(
     const refund = await tx(async (client) => {
       const order = await lockOrder(client, orderId);
       if (!order) throw notFound('Order not found');
-      const remaining = await leftToRefund(client, order);
+      const left = await leftToRefund(client, order);
+      const remaining = method === 'store_credit' ? left.all : left.money;
       if (amount > remaining + 0.001) {
-        throw badRequest(`Cannot refund ${amount_ghs} — only ${remaining.toFixed(2)} remaining`);
+        throw badRequest(`Cannot refund ${amount_ghs} — only ${remaining.toFixed(2)} remaining`
+          + (method === 'store_credit' ? '' : restIsCredit(left, 'choose Store credit to give that back')));
       }
       if (method === 'paystack') {
         if (!order.paystack_reference) throw badRequest('No Paystack reference on this order');
@@ -992,23 +999,25 @@ router.post('/orders/:id/refund', asyncHandler(async (req, res) => {
   // click waits and then finds it refunded. The amount is what's left after
   // any earlier refunds: Paystack refuses a whole-transaction refund once
   // part of it has gone back.
-  const { order, refund } = await tx(async (c) => {
+  const { order, refund, back } = await tx(async (c) => {
     const order = await lockOrder(c, req.params.id);
     if (!order) throw notFound("We couldn't find that order.");
     if (order.payment_status !== 'paid') throw badRequest('Order is not in paid status');
+    const { money, all, alreadyBack } = await leftToRefund(c, order);
+    if (all <= 0 && alreadyBack > 0) throw badRequest('This order has already been refunded in full');
+    const details = { reason: 'Full refund from the orders page', adminId: req.user.id };
+    if (money <= 0) return { order, back: await refundWithoutMoney(c, order, details) };
     if (!order.paystack_reference) throw badRequest("This order wasn't paid through Paystack — use Manual refund on its page instead");
-    const amount = await leftToRefund(c, order);
-    if (amount <= 0) throw badRequest('This order has already been refunded in full');
     await c.query(`UPDATE orders SET status = 'refunded' WHERE id = $1`, [order.id]);
-    const refund = await claimRefund(c, order, {
-      kind: 'whole', amount, reason: 'Full refund from the orders page', adminId: req.user.id,
-    });
+    const refund = await claimRefund(c, order, { kind: 'whole', amount: money, ...details });
     return { order, refund };
   });
-  const result = await sendRefund(refund, {
+  const result = refund ? await sendRefund(refund, {
     adminId: req.user.id,
     undo: (c) => c.query('UPDATE orders SET payment_status = $1, status = $2 WHERE id = $3', [order.payment_status, order.status, order.id]),
-  });
+  }) : { sent: true, amount: 0 };
+  const to = order.email || order.shipping_address?.email;
+  if (back && to) emailInBackground({ to, ...emailTemplates.refundedToAccount(order, back) }, 'Refund email failed', { orderId: order.id });
 
   await logAdminAction(req.user.id, 'order.refund',
     { id: order.id, reference: order.paystack_reference, amount: result.amount, sent: result.sent }, req.ip);
@@ -1440,16 +1449,20 @@ router.post('/returns/:id/refund', asyncHandler(async (req, res) => {
     const { rows: [ret] } = await c.query('SELECT * FROM returns WHERE id = $1', [req.params.id]);
     if (ret.status !== 'received')
       throw badRequest(`Cannot issue refund — current status is '${ret.status}'`);
-    const maxRefund = await leftToRefund(c, order);
+    const left = await leftToRefund(c, order);
+    // With no money left to give back, only store credit or points paid for it.
+    const resolution = ret.resolution === 'refund' && left.money <= 0 && left.all > 0 ? 'store_credit' : ret.resolution;
+    const maxRefund = resolution === 'refund' ? left.money : left.all;
     if (amount > maxRefund + 0.001) // float tolerance
-      throw badRequest(`Refund amount exceeds maximum of GH₵ ${maxRefund.toFixed(2)} for this order`);
-    const throughPaystack = ret.resolution === 'refund' && !PAID_IN_PERSON.includes(order.payment_method);
+      throw badRequest(`Refund amount exceeds maximum of GH₵ ${maxRefund.toFixed(2)} for this order`
+        + (resolution === 'refund' ? restIsCredit(left, "give that back as store credit, with Manual refund on the order's page") : ''));
+    const throughPaystack = resolution === 'refund' && !PAID_IN_PERSON.includes(order.payment_method);
     if (throughPaystack && !order.paystack_reference)
       throw badRequest('No Paystack reference found on this order');
     const claimed = await c.query(
-      `UPDATE returns SET status = 'refunded', refunded_at = NOW(), refund_amount_ghs = $1
+      `UPDATE returns SET status = 'refunded', refunded_at = NOW(), refund_amount_ghs = $1, resolution = $3
         WHERE id = $2 AND status = 'received' RETURNING id`,
-      [amount, ret.id]
+      [amount, ret.id, resolution]
     );
     if (!claimed.rows.length) throw badRequest('This return is already being refunded');
     if (throughPaystack) {
@@ -1461,7 +1474,7 @@ router.post('/returns/:id/refund', asyncHandler(async (req, res) => {
 
     if (restock) await restockReturn(c, ret.id, req.user.id);
     // After the stock, as at checkout.
-    if (ret.resolution === 'store_credit') {
+    if (resolution === 'store_credit') {
       await c.query(
         'UPDATE users SET store_credit_ghs = store_credit_ghs + $1 WHERE id = $2',
         [amount, ret.user_id]
@@ -2733,15 +2746,10 @@ router.post('/customers/:id/resend-confirmation', asyncHandler(async (req, res) 
     'SELECT product_name, unit_price, variant_description, product_image, quantity FROM order_items WHERE order_id = $1',
     [order.id]
   );
-  const { rows: couponRows } = await query(
-    'SELECT discount_amount FROM order_coupons WHERE order_id = $1 LIMIT 1',
-    [order.id]
-  );
-  const couponDiscount = (couponRows[0] ? Number(couponRows[0].discount_amount) : 0)
-    + Number(order.bundle_discount_ghs || 0);
+  const cameOff = await whatCameOff({ query }, order);
   const cfg = await getSettings();
   const expressRateGhs = Number(cfg.shipping_express_ghs ?? 80);
-  const tpl = emailTemplates.orderConfirmation(order, items, { couponDiscount, expressRateGhs, taxRatePercent: cfg.tax_rate_percent });
+  const tpl = emailTemplates.orderConfirmation(order, items, { cameOff, expressRateGhs, taxRatePercent: cfg.tax_rate_percent });
   await sendEmail({ to: customer.email, ...tpl });
 
   await query(

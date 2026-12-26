@@ -333,7 +333,8 @@ export const emailTemplates = {
     };
   },
 
-  orderConfirmation: (order, items = [], { couponDiscount = 0, expressRateGhs = null, taxRatePercent = null } = {}) => {
+  // `cameOff` is whatCameOff() in creditAndPoints.js.
+  orderConfirmation: (order, items = [], { cameOff = [], expressRateGhs = null, taxRatePercent = null } = {}) => {
     const address = parseAddress(order.shipping_address);
     const first = firstName(address.name);
 
@@ -341,9 +342,6 @@ export const emailTemplates = {
     const shipping = Number(order.shipping_cost);
     const tax = Number(order.tax);
     const total = Number(order.total);
-    const discount = Number(couponDiscount) || 0;
-    // Store credit isn't a column — derived the same way receipt.js does.
-    const credit = Math.max(0, +(subtotal + shipping + tax - discount - total).toFixed(2));
 
     // Explicit HTML width= attributes (not just inline style) on every cell —
     // Outlook's Word rendering engine and some Gmail mobile paths don't
@@ -372,8 +370,7 @@ export const emailTemplates = {
       ${totalsRow('Subtotal', formatGHS(subtotal))}
       ${totalsRow('Shipping', shipping === 0 ? 'Free' : formatGHS(shipping))}
       ${totalsRow(vatLabel(order, taxRatePercent), formatGHS(tax))}
-      ${discount > 0 ? totalsRow('Discount', `− ${formatGHS(discount)}`) : ''}
-      ${credit > 0 ? totalsRow('Store credit', `− ${formatGHS(credit)}`) : ''}
+      ${cameOff.map(([what, amount]) => totalsRow(what, `− ${formatGHS(amount)}`)).join('')}
       ${totalsRow('Total', formatGHS(total), { bold: true, hairline: true })}
     </table>`;
 
@@ -421,10 +418,9 @@ export const emailTemplates = {
       `Subtotal: ${formatGHS(subtotal)}`,
       `Shipping: ${shipping === 0 ? 'Free' : formatGHS(shipping)}`,
       `${vatLabel(order, taxRatePercent)}: ${formatGHS(tax)}`,
-      discount > 0 ? `Discount: − ${formatGHS(discount)}` : null,
-      credit > 0 ? `Store credit: − ${formatGHS(credit)}` : null,
+      ...cameOff.map(([what, amount]) => `${what}: − ${formatGHS(amount)}`),
       `Total: ${formatGHS(total)}`,
-    ].filter(Boolean).join('\n');
+    ].join('\n');
 
     return {
       subject: `Your UrbanPulse order ${order.order_number}`,
@@ -576,6 +572,22 @@ export const emailTemplates = {
       subject: `Refund processed for order ${o.order_number}`,
       html: renderLayout({ preheader: `${formatGHS(o.total)} refund processed for order ${o.order_number}`, bodyHtml }),
       text: `Your refund for order ${o.order_number} has been processed.${why ? ` ${why}` : ''} ${formatGHS(o.total)} will be returned within 5–10 business days.${renderTextFooter()}`,
+    };
+  },
+
+  // Nothing was left to pay back in money. `back` says what went back instead
+  // (backInAccount in creditAndPoints.js).
+  refundedToAccount: (o, back) => {
+    const bodyHtml = `
+      ${eyebrow('Refund processed')}
+      ${h1('Your refund has been processed.')}
+      <p style="margin:0 0 4px;font-family:${MONO};font-size:13px;color:${COLOR.muted};">${escapeHtml(o.order_number)}</p>
+      <p style="margin:16px 0 0;font-size:15px;line-height:1.6;">${escapeHtml(back)}, ready for your next order.</p>
+    `;
+    return {
+      subject: `Refund processed for order ${o.order_number}`,
+      html: renderLayout({ preheader: `Order ${o.order_number}: ${back}`, bodyHtml }),
+      text: `Your refund for order ${o.order_number} has been processed. ${back}, ready for your next order.${renderTextFooter()}`,
     };
   },
 
