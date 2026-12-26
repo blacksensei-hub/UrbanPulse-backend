@@ -102,6 +102,9 @@ export function bundleDiscount(items, settings = {}) {
   return { discount, lines, note };
 }
 
+// The least that can be paid: it's the smallest payment Paystack takes.
+export const LEAST_PAYMENT_GHS = 0.1;
+
 /**
  * Everything after the items, delivery, bundle saving and coupon: tax, store
  * credit and loyalty points, applied in that order (coupon → store credit →
@@ -112,8 +115,12 @@ export function bundleDiscount(items, settings = {}) {
  * Pass 0 for credit or points the customer isn't using (a guest, or loyalty
  * switched off). Fewer points than the minimum redeem nothing.
  *
- * → { tax, credit, points, pointsGhs, maxPoints, total }
+ * What's left can be less than anyone can pay: points are worth 10 pesewas each,
+ * so they rarely come to the exact price. Then the customer doesn't pay it.
+ *
+ * → { tax, credit, points, pointsGhs, maxPoints, rounding, total }
  *   maxPoints: the most points this order could take, for the checkout slider.
+ *   rounding: the few pesewas that don't have to be paid.
  */
 export function orderTotals({
   subtotal, shipping, bundleDiscount: bundle = 0, couponDiscount = 0, taxRatePercent = 12.5,
@@ -126,10 +133,12 @@ export function orderTotals({
   const credit = Math.max(0, money(Math.min(Number(creditRequested) || 0, Number(creditAvailable) || 0, beforeCredit)));
   const beforePoints = money(subtotal + shipping + tax - bundle - couponDiscount - credit);
   const rate = Number(redeemRateGhs);
-  const maxPoints = Math.max(0, Math.min(Number(pointsBalance) || 0, Math.floor(beforePoints / rate)));
+  // 0.3 / 0.1 is a little under 3.
+  const maxPoints = Math.max(0, Math.min(Number(pointsBalance) || 0, Math.floor(+(beforePoints / rate).toFixed(6))));
   let points = Math.max(0, Math.min(Math.floor(Number(pointsRequested) || 0), maxPoints));
   if (points > 0 && points < Number(minRedeemPoints)) points = 0;
   const pointsGhs = money(points * rate);
-  const total = money(subtotal + shipping + tax - bundle - couponDiscount - credit - pointsGhs);
-  return { tax, credit, points, pointsGhs, maxPoints, total };
+  const left = Math.max(0, money(subtotal + shipping + tax - bundle - couponDiscount - credit - pointsGhs));
+  const total = left < LEAST_PAYMENT_GHS ? 0 : left;
+  return { tax, credit, points, pointsGhs, maxPoints, rounding: money(left - total), total };
 }

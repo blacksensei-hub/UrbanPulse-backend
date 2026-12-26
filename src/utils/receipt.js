@@ -37,10 +37,10 @@ function formatGHS(amount) {
  * @param {object} order         - Full order row from the orders table
  * @param {object[]} items       - Rows from order_items
  * @param {object|null} user     - { name, email } from users table (or null for guest)
- * @param {{ couponDiscount?: number }} options
+ * @param {{ cameOff?: [string, number][] }} options - whatCameOff() in creditAndPoints.js
  * @returns {Promise<Buffer>}
  */
-export async function generateReceiptPDF(order, items, user, { couponDiscount = 0 } = {}) {
+export async function generateReceiptPDF(order, items, user, { cameOff = [] } = {}) {
   let settings = {};
   try { settings = await getSettings(); } catch { /* fall back to defaults */ }
   const BUSINESS = {
@@ -108,7 +108,7 @@ export async function generateReceiptPDF(order, items, user, { couponDiscount = 
     const orderDate    = new Date(order.created_at).toLocaleDateString('en-GB', {
       day: '2-digit', month: 'long', year: 'numeric',
     });
-    const paymentLabel = PAYMENT_LABELS[order.payment_method] ?? 'Paystack';
+    const paymentLabel = Number(order.total) > 0 ? PAYMENT_LABELS[order.payment_method] ?? 'Paystack' : 'Nothing left to pay';
     const statusText   = (order.status || '').replace(/_/g, ' ');
 
     doc.font('Sans').fontSize(8.5).fillColor(MUTED)
@@ -157,8 +157,6 @@ export async function generateReceiptPDF(order, items, user, { couponDiscount = 
     const shipping = Number(order.shipping_cost);
     const tax      = Number(order.tax);
     const total    = Number(order.total);
-    // Store credit is not stored directly — derive from the totals equation
-    const credit   = Math.max(0, +(subtotal + shipping + tax - couponDiscount - total).toFixed(2));
 
     const TX = 360, VX = 470;
     let ty = ry + 18;
@@ -175,8 +173,7 @@ export async function generateReceiptPDF(order, items, user, { couponDiscount = 
     totRow('Subtotal',    formatGHS(subtotal));
     totRow('Shipping',    shipping === 0 ? 'Free' : formatGHS(shipping));
     totRow(vatLabel(order, settings.tax_rate_percent), formatGHS(tax));
-    if (couponDiscount > 0) totRow('Discount',     `− ${formatGHS(couponDiscount)}`);
-    if (credit > 0)         totRow('Store credit', `− ${formatGHS(credit)}`);
+    for (const [what, amount] of cameOff) totRow(what, `− ${formatGHS(amount)}`);
 
     doc.moveTo(TX, ty).lineTo(545, ty).strokeColor(TEXT).lineWidth(0.5).stroke();
     ty += 8;

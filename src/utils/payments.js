@@ -11,8 +11,12 @@
 // order is reinstated if its stock and store credit are still there, and
 // otherwise the payment is refunded (paystackRefunds.js). It's also refunded if
 // the customer ordered something else instead (replaceOrder.js).
+//
+// An order with nothing left to pay is paid once it's placed (routes/orders.js).
 
+import { waitUntil } from '@vercel/functions';
 import { tx, query } from '../db/index.js';
+import { whatCameOff } from './creditAndPoints.js';
 import { sendEmail, emailTemplates } from './email.js';
 import { sendSMS, smsTemplates } from './sms.js';
 import { logger } from './logger.js';
@@ -140,6 +144,29 @@ export async function orderJustPaid(reference, charge) {
 }
 
 /**
+ * Marks an order paid, with its history and the points it earns. Returns its
+ * new row, or undefined if it was paid already. The caller has it locked.
+ */
+export async function markPaid(client, order, { note, reference = null }) {
+  const { rows: [paid] } = await client.query(
+    `UPDATE orders SET payment_status = 'paid', status = 'processing', paystack_reference = COALESCE($2, paystack_reference)
+      WHERE id = $1 AND payment_status <> 'paid' RETURNING *`,
+    [order.id, reference]
+  );
+  if (!paid) return undefined;
+  await client.query(
+    'INSERT INTO order_status_history (order_id, status, note) VALUES ($1, $2, $3)',
+    [paid.id, 'paid', note]
+  );
+  await client.query(
+    'INSERT INTO order_status_history (order_id, status, note) VALUES ($1, $2, $3)',
+    [paid.id, 'processing', null]
+  );
+  await awardPointsForOrder(client, paid);
+  return paid;
+}
+
+/**
  * Marks the order paid if `charge` (Paystack's transaction data) is a
  * successful payment of its full total. Returns the order when this call
  * marked it paid, otherwise null.
@@ -177,22 +204,8 @@ export async function confirmPayment(reference, charge) {
     }
     // With the reference that was paid, which a refund needs: an older order may
     // have been given a newer one since.
-    const { rows } = await c.query(
-      `UPDATE orders SET payment_status = 'paid', status = 'processing', paystack_reference = $2
-        WHERE id = $1 AND payment_status <> 'paid' RETURNING *`,
-      [found.id, reference]
-    );
-    const ord = rows[0];
+    const ord = await markPaid(c, found, { note, reference });
     if (!ord) return null;
-    await c.query(
-      'INSERT INTO order_status_history (order_id, status, note) VALUES ($1, $2, $3)',
-      [ord.id, 'paid', note]
-    );
-    await c.query(
-      'INSERT INTO order_status_history (order_id, status, note) VALUES ($1, $2, $3)',
-      [ord.id, 'processing', null]
-    );
-    await awardPointsForOrder(c, ord);
     // What was paid for leaves the bag. Anything added to it since stays.
     const cartId = Number(charge.metadata?.cart_id);
     if (Number.isInteger(cartId)) {
@@ -218,16 +231,10 @@ async function notifyPaid(order) {
       'SELECT product_name, unit_price, variant_description, product_image, quantity FROM order_items WHERE order_id = $1',
       [order.id]
     );
-    const { rows: couponRows } = await query(
-      'SELECT discount_amount FROM order_coupons WHERE order_id = $1 LIMIT 1',
-      [order.id]
-    );
-    // Bundle saving included, or the email would show it as store credit.
-    const couponDiscount = (couponRows[0] ? Number(couponRows[0].discount_amount) : 0)
-      + Number(order.bundle_discount_ghs || 0);
+    const cameOff = await whatCameOff({ query }, order);
     const cfg = await getSettings();
     const expressRateGhs = Number(cfg.shipping_express_ghs ?? 80);
-    await sendEmail({ to: email, ...emailTemplates.orderConfirmation(order, items, { couponDiscount, expressRateGhs, taxRatePercent: cfg.tax_rate_percent }) })
+    await sendEmail({ to: email, ...emailTemplates.orderConfirmation(order, items, { cameOff, expressRateGhs, taxRatePercent: cfg.tax_rate_percent }) })
       .catch((err) => logger.error('Order confirmation email failed', { orderId: order.id, err: err.message }));
   }
   if (phone) {
@@ -237,4 +244,9 @@ async function notifyPaid(order) {
   await checkAndQualifyReferral(order.id, order.user_id).catch((err) =>
     logger.error(`Referral qualify error (order ${order.id}): ${err.message}`)
   );
+}
+
+/** The same for an order that was paid as it was placed. Its customer doesn't wait for it: see emailInBackground. */
+export function notifyPaidInBackground(order) {
+  waitUntil(notifyPaid(order).catch((err) => logger.error('Order confirmation failed', { orderId: order.id, err: err.message })));
 }

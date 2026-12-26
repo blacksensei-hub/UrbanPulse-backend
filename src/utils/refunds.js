@@ -7,12 +7,15 @@
 // What goes back through Paystack is sent after that (paystackRefunds.js).
 //
 // Store credit and loyalty points spent on an order go back when the order
-// is cancelled unpaid or refunded in full, never on a partial refund. What
-// goes back is what's still outstanding (spent, less anything already
-// returned), so an order that expired, was reinstated by a late payment and
-// was then refunded returns its credit and points once.
+// is cancelled unpaid or refunded in full. What goes back is what's still
+// outstanding (spent, less anything already returned), so an order that
+// expired, was reinstated by a late payment and was then refunded returns its
+// credit and points once. A partial refund can give them back too, as store
+// credit, and that counts as well.
 
-import { badRequest } from './helpers.js';
+import { backInAccount, putTowards } from './creditAndPoints.js';
+import { badRequest, toPesewa } from './helpers.js';
+import { clawbackPointsForOrder } from './loyalty.js';
 import { getSettings } from './settingsCache.js';
 import { byStockOrder } from './stockOrder.js';
 
@@ -31,11 +34,39 @@ export const REFUND_WAITS = `e.field = 'refund_failed' AND (e.after_value ? 'kin
     SELECT 1 FROM order_edits newer
      WHERE newer.order_id = e.order_id AND newer.field = 'refund_failed' AND newer.id > e.id)))`;
 
-// What can still go back on an order: its total less what every kind of refund
-// has given back so far (returns, to card or store credit, manual refunds and a
-// full refund), so together they never come to more than was paid. A refund
-// through Paystack that's still being sent, or waits, has to be finished first.
-// The caller has the order locked.
+// What an order was paid with and still holds, after every kind of refund so
+// far (returns, manual refunds and a full refund): `money`, `credit` and
+// `points`. Each goes back as what it was. A refund given as store credit comes
+// out of the credit first, then out of the points, and only then the money.
+async function stillHeld(client, order) {
+  const { rows: [back] } = await client.query(
+    `SELECT COALESCE(SUM(amount) FILTER (WHERE in_credit), 0)::float AS credit,
+            COALESCE(SUM(amount) FILTER (WHERE NOT in_credit), 0)::float AS money
+       FROM (SELECT refund_amount_ghs AS amount, resolution IS DISTINCT FROM 'refund' AS in_credit
+               FROM returns WHERE order_id = $1 AND status = 'refunded'
+             UNION ALL
+             SELECT (after_value->>'amount')::numeric, (after_value->>'method') IS NOT DISTINCT FROM 'store_credit'
+               FROM order_edits WHERE order_id = $1 AND field IN ('manual_refund', 'refund')) AS refunds`,
+    [order.id]
+  );
+  const { credit, points, pointsGhs, rate } = await putTowards(client, order);
+  const fromPoints = Math.max(0, toPesewa(back.credit - credit));
+  const fromMoney = Math.max(0, toPesewa(fromPoints - pointsGhs));
+  return {
+    money: Math.max(0, toPesewa(Number(order.total) - back.money - fromMoney)),
+    credit: Math.max(0, toPesewa(credit - back.credit)),
+    points: fromPoints > 0 ? Math.max(0, points - Math.ceil(+(fromPoints / rate).toFixed(6))) : points,
+    rate,
+    alreadyBack: toPesewa(back.credit + back.money),
+  };
+}
+
+/**
+ * What can still go back on an order, so that refunds of every kind together
+ * never come to more than was paid: `money`, and `all` with the store credit
+ * and points it was paid with. A refund through Paystack that's still being
+ * sent, or waits, has to be finished first. The caller has the order locked.
+ */
 export async function leftToRefund(client, order) {
   const { rows: [unfinished] } = await client.query(
     `SELECT e.field FROM order_edits e JOIN orders o ON o.id = e.order_id
@@ -45,14 +76,11 @@ export async function leftToRefund(client, order) {
   if (unfinished?.field === 'refunding') throw badRequest('A refund on this order is still being sent. Give it a minute, then try again.');
   if (unfinished) throw badRequest("A refund on this order hasn't gone through yet. Finish that one on the Today page first.");
 
-  const { rows: [back] } = await client.query(
-    `SELECT COALESCE((SELECT SUM(refund_amount_ghs) FROM returns
-                       WHERE order_id = $1 AND status = 'refunded'), 0)
-          + COALESCE((SELECT SUM((after_value->>'amount')::numeric) FROM order_edits
-                       WHERE order_id = $1 AND field IN ('manual_refund', 'refund')), 0) AS total`,
-    [order.id]
-  );
-  return +(Number(order.total) - Number(back.total)).toFixed(2);
+  const { money, credit, points, rate, alreadyBack } = await stillHeld(client, order);
+  // Before it's paid, cancelling it gives the credit and points back, and once
+  // it's refunded they have gone back.
+  const paid = order.payment_status === 'paid';
+  return { money, all: paid ? toPesewa(money + credit + points * rate) : money, alreadyBack };
 }
 
 // Puts `quantity` of a size back in stock, and in its stock history.
@@ -82,7 +110,8 @@ export async function restockReturn(client, returnId, adminId) {
 
 // What a whole order held goes back when it's refunded: its stock, pre-order
 // places, store credit and points. The customer comes after the stock, as at
-// checkout: they may be ordering the same things again right now.
+// checkout: they may be ordering the same things again right now. Returns the
+// credit and points.
 export async function giveOrderBack(client, order, adminId) {
   // Pre-order items took a place, not stock. Units a refunded return already
   // dealt with (restocked or not) are left out.
@@ -99,8 +128,29 @@ export async function giveOrderBack(client, order, adminId) {
     if (item.variant_id && item.quantity > 0) await restock(client, item.variant_id, item.quantity, `Refund on order ${order.order_number}`, adminId);
   }
   await rollbackPreorderCount(client, order.id);
-  await returnCreditSpent(client, order, 'refund');
-  await returnPointsRedeemed(client, order);
+  const { credit, points } = await stillHeld(client, order);
+  await returnCredit(client, order, credit, 'refund');
+  await returnPoints(client, order, points);
+  return { credit, points };
+}
+
+/**
+ * Refunds a whole order that holds no money: store credit or points paid for
+ * all of it, or the money went back before. Returns what goes back to the
+ * customer's account, in words. The caller has the order locked.
+ */
+export async function refundWithoutMoney(client, order, { reason, adminId }) {
+  const given = await giveOrderBack(client, order, adminId);
+  await clawbackPointsForOrder(client, order.id);
+  await client.query("UPDATE orders SET status = 'refunded', payment_status = 'refunded' WHERE id = $1", [order.id]);
+  const back = backInAccount(given);
+  await client.query("INSERT INTO order_status_history (order_id, status, note) VALUES ($1, 'refunded', $2)", [order.id, back]);
+  await client.query(
+    `INSERT INTO order_edits (order_id, field, before_value, after_value, reason, admin_id)
+     VALUES ($1, 'refund', $2, $3, $4, $5)`,
+    [order.id, { amount: 0 }, { amount: 0, ...given }, reason, adminId]
+  );
+  return back;
 }
 
 // Pre-order places the order took go back to the product.
@@ -122,17 +172,8 @@ export async function rollbackPreorderCount(client, orderId) {
 }
 
 // Store credit the customer spent on the order goes back to their balance.
-// Outstanding = spent ('spent_on_order', negative) less what a cancellation
-// already gave back ('order_cancelled', positive).
-export async function returnCreditSpent(client, order, reason) {
-  if (!order.user_id) return 0;
-  const { rows: [spent] } = await client.query(
-    `SELECT COALESCE(SUM(-amount_ghs), 0) AS amount FROM store_credit_ledger
-      WHERE related_id = $1 AND user_id = $2 AND reason IN ('spent_on_order', 'order_cancelled')`,
-    [order.id, order.user_id]
-  );
-  const amount = Number(spent.amount);
-  if (amount <= 0) return 0;
+async function returnCredit(client, order, amount, reason) {
+  if (amount <= 0) return;
   await client.query(
     'UPDATE users SET store_credit_ghs = store_credit_ghs + $1 WHERE id = $2',
     [amount, order.user_id]
@@ -142,31 +183,22 @@ export async function returnCreditSpent(client, order, reason) {
      VALUES ($1, $2, $3, $4)`,
     [order.user_id, amount, reason, order.id]
   );
-  return amount;
 }
 
 // Loyalty points redeemed on the order go back to the customer as a fresh
 // batch that expires like newly earned points (old ones may have lapsed in the
-// meantime). Outstanding = redeemed ('redeemed_credit', negative) less any
-// already returned ('points_returned', positive). Lifetime points and tier are
-// untouched: redeeming never lowered them.
-export async function returnPointsRedeemed(client, order) {
-  if (!order.user_id) return 0;
-  const { rows: [r] } = await client.query(
-    `SELECT COALESCE(SUM(-delta), 0)::int AS points FROM loyalty_ledger
-      WHERE related_id = $1 AND user_id = $2 AND reason IN ('redeemed_credit', 'points_returned')`,
-    [order.id, order.user_id]
-  );
-  if (r.points <= 0) return 0;
+// meantime). Lifetime points and tier are untouched: redeeming never lowered
+// them.
+async function returnPoints(client, order, points) {
+  if (points <= 0) return;
   const cfg = await getSettings(client);
   const expireDays = Number(cfg.loyalty_points_expire_days ?? 365);
-  await client.query('UPDATE users SET loyalty_points = loyalty_points + $1 WHERE id = $2', [r.points, order.user_id]);
+  await client.query('UPDATE users SET loyalty_points = loyalty_points + $1 WHERE id = $2', [points, order.user_id]);
   await client.query(
     `INSERT INTO loyalty_ledger (user_id, delta, reason, related_id, expires_at)
      VALUES ($1, $2, 'points_returned', $3, NOW() + ($4 || ' days')::interval)`,
-    [order.user_id, r.points, order.id, expireDays]
+    [order.user_id, points, order.id, expireDays]
   );
-  return r.points;
 }
 
 // The history note an order gets when the expiry job (jobs/orderExpiry.js)
@@ -204,8 +236,9 @@ export async function releaseUnpaidOrder(client, order) {
     );
   }
   await rollbackPreorderCount(client, order.id);
-  await returnCreditSpent(client, order, 'order_cancelled');
-  await returnPointsRedeemed(client, order);
+  const { credit, points } = await putTowards(client, order);
+  await returnCredit(client, order, credit, 'order_cancelled');
+  await returnPoints(client, order, points);
   await client.query(
     `UPDATE coupons SET used_count = GREATEST(used_count - 1, 0)
       WHERE id IN (SELECT coupon_id FROM order_coupons WHERE order_id = $1)`,

@@ -94,6 +94,8 @@ export async function openStore(name) {
   app.use('/api/orders', (await import('../../src/routes/orders.js')).default);
   app.use('/api/checkout', (await import('../../src/routes/checkout.js')).default);
   app.use('/api/returns', (await import('../../src/routes/returns.js')).default);
+  app.use('/api/referrals', (await import('../../src/routes/referrals.js')).default);
+  app.use('/api/loyalty', (await import('../../src/routes/loyalty.js')).default);
   app.use('/api/auth', (await import('../../src/routes/auth.js')).default);
   app.use('/api/admin', (await import('../../src/routes/admin.js')).default);
   app.use('/api/cron', (await import('../../src/routes/cron.js')).default);

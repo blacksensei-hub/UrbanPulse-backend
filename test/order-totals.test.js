@@ -11,7 +11,7 @@ import { orderTotals } from '../src/utils/pricing.js';
 const base = { subtotal: 200, shipping: 30, taxRatePercent: 12.5 };
 
 test('tax is on the subtotal only, and adds to the total', () => {
-  assert.deepEqual(orderTotals(base), { tax: 25, credit: 0, points: 0, pointsGhs: 0, maxPoints: 0, total: 255 });
+  assert.deepEqual(orderTotals(base), { tax: 25, credit: 0, points: 0, pointsGhs: 0, maxPoints: 0, rounding: 0, total: 255 });
 });
 
 test('the bundle saving and coupon come off before credit and points', () => {
@@ -48,6 +48,28 @@ test('points are whole, and never more than the balance or the total allows', ()
   assert.equal(orderTotals({ ...base, pointsRequested: 150.7, pointsBalance: 500 }).points, 150);
   assert.equal(orderTotals({ ...base, pointsRequested: 5000, pointsBalance: 300 }).points, 300);
   assert.equal(orderTotals({ ...base, pointsRequested: 99999, pointsBalance: 99999 }).maxPoints, 2550);
+});
+
+test("less than 10 pesewas can't be paid, so it isn't charged", () => {
+  // GH₵ 168.75: points take 168.70 of it.
+  const small = { subtotal: 150, shipping: 0, taxRatePercent: 12.5 };
+  const points = orderTotals({ ...small, pointsRequested: 5000, pointsBalance: 5000 });
+  assert.deepEqual([points.points, points.pointsGhs, points.rounding, points.total], [1687, 168.7, 0.05, 0]);
+  const credit = (creditAvailable) => orderTotals({ ...small, creditRequested: creditAvailable, creditAvailable });
+  assert.deepEqual([credit(168.66).rounding, credit(168.66).total], [0.09, 0]);
+  assert.deepEqual([credit(168.65).rounding, credit(168.65).total], [0, 0.1]);
+});
+
+test('points can pay to the last pesewa', () => {
+  for (const subtotal of [10.1, 10.7, 11.6]) {
+    const t = orderTotals({ subtotal, shipping: 0, taxRatePercent: 0, pointsRequested: 99999, pointsBalance: 99999 });
+    assert.deepEqual([t.points, t.rounding, t.total], [Math.round(subtotal * 10), 0, 0]);
+  }
+});
+
+test('discounts never take the total below nothing', () => {
+  const t = orderTotals({ subtotal: 200, shipping: 0, taxRatePercent: 0, bundleDiscount: 50, couponDiscount: 200, creditRequested: 10, creditAvailable: 10 });
+  assert.deepEqual([t.credit, t.rounding, t.total], [0, 0, 0]);
 });
 
 test('missing, negative or text amounts are read safely', () => {

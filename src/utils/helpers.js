@@ -11,6 +11,9 @@ export class HttpError extends Error {
   }
 }
 
+// An amount in cedis, to the pesewa: adding amounts up can leave them a hair off.
+export const toPesewa = (v) => +Number(v).toFixed(2);
+
 export const notFound = (msg = 'Not found') => new HttpError(404, msg);
 export const badRequest = (msg, details) => new HttpError(400, msg, details);
 export const unauthorized = (msg = 'Unauthorized') => new HttpError(401, msg);

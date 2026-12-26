@@ -21,6 +21,8 @@ function buildLabel(row) {
       return `Redeemed on order ${orderRef} · ${sign}${pts} pts`;
     case 'refund_clawback':
       return `Refund adjustment on order ${orderRef} · ${sign}${pts} pts`;
+    case 'points_returned':
+      return `Back from order ${orderRef} · ${sign}${pts} pts`;
     case 'expired':
       return `Expired · ${sign}${pts} pts`;
     case 'manual_adjustment':
@@ -108,7 +110,7 @@ router.get('/ledger', requireAuth, asyncHandler(async (req, res) => {
     `SELECT l.id, l.delta, l.reason, l.related_id, l.created_at, o.order_number
      FROM loyalty_ledger l
      LEFT JOIN orders o
-       ON o.id = l.related_id AND l.reason IN ('earned_purchase', 'redeemed_credit', 'refund_clawback')
+       ON o.id = l.related_id AND l.reason IN ('earned_purchase', 'redeemed_credit', 'refund_clawback', 'points_returned')
      WHERE l.user_id = $1 ${whereBefore}
      ORDER BY l.created_at DESC
      LIMIT $2`,
