@@ -29,6 +29,7 @@ import { variantsById, wholeQuantity, addOrderItem, changeOrderItems, totalsForI
 import { byStockOrder } from '../utils/stockOrder.js';
 import { logger } from '../utils/logger.js';
 import { normalizeCategory } from '../utils/category.js';
+import { sameName, tidyColor, tidySize, tidyVariant } from '../utils/sizeNames.js';
 import { notifyBackInStock, isMissingTable } from '../utils/stockAlerts.js';
 
 const upload = multer({
@@ -66,6 +67,7 @@ function cleanSizeChart(raw) {
   if (columns.length < 2) return null;
   const rows = (Array.isArray(raw.rows) ? raw.rows : [])
     .map((r) => columns.map((_, i) => cell(Array.isArray(r) ? r[i] : '')))
+    .map(([size, ...measurements]) => [tidySize(size), ...measurements])
     .filter((r) => r[0])
     .slice(0, 30);
   if (!rows.length) return null;
@@ -283,11 +285,11 @@ router.post(
     );
     const product = rows[0];
     if (Array.isArray(p.variants) && p.variants.length) {
-      for (const v of p.variants) {
+      for (const v of p.variants.map((each) => tidyVariant(each, p.variants))) {
         await query(
           `INSERT INTO product_variants (product_id,size,color,sku,stock,price_adjustment)
            VALUES ($1,$2,$3,$4,$5,$6)`,
-          [product.id, v.size || null, v.color || null, v.sku || null, Number(v.stock) || 0, Number(v.price_adjustment) || 0]
+          [product.id, v.size, v.color, v.sku || null, Number(v.stock) || 0, Number(v.price_adjustment) || 0]
         );
       }
     }
@@ -344,19 +346,19 @@ router.put('/products/:id', asyncHandler(async (req, res) => {
       for (const e of existing) {
         if (!sent.has(e.id)) await removeSize(client, e);
       }
-      for (const v of p.variants) {
+      for (const v of p.variants.map((each) => tidyVariant(each, p.variants))) {
         if (v.id) {
           await client.query(
             `UPDATE product_variants
                 SET size = $1, color = $2, sku = $3, stock = $4, price_adjustment = $5
               WHERE id = $6 AND product_id = $7`,
-            [v.size || null, v.color || null, v.sku || null, stock.get(v.id), Number(v.price_adjustment) || 0, v.id, req.params.id]
+            [v.size, v.color, v.sku || null, stock.get(v.id), Number(v.price_adjustment) || 0, v.id, req.params.id]
           );
         } else if (v.size || v.color || v.sku) {
           await client.query(
             `INSERT INTO product_variants (product_id,size,color,sku,stock,price_adjustment)
              VALUES ($1,$2,$3,$4,$5,$6)`,
-            [req.params.id, v.size || null, v.color || null, v.sku || null, Number(v.stock) || 0, Number(v.price_adjustment) || 0]
+            [req.params.id, v.size, v.color, v.sku || null, Number(v.stock) || 0, Number(v.price_adjustment) || 0]
           );
         }
       }
@@ -378,7 +380,7 @@ router.post('/products/:id/variants', asyncHandler(async (req, res) => {
   const { size, color, sku, stock } = req.body;
   const { rows } = await query(
     `INSERT INTO product_variants (product_id,size,color,sku,stock) VALUES ($1,$2,$3,$4,$5) RETURNING *`,
-    [req.params.id, size, color, sku, stock ?? 0]
+    [req.params.id, tidySize(size), tidyColor(color), sku, stock ?? 0]
   );
   res.status(201).json(rows[0]);
 }));
@@ -390,7 +392,7 @@ router.put('/variants/:id', asyncHandler(async (req, res) => {
       size=COALESCE($1,size), color=COALESCE($2,color),
       sku=COALESCE($3,sku), stock=COALESCE($4,stock)
      WHERE id=$5 RETURNING *`,
-    [size ?? null, color ?? null, sku ?? null, stock ?? null, req.params.id]
+    [tidySize(size), tidyColor(color), sku ?? null, stock ?? null, req.params.id]
   );
   if (!rows[0]) throw notFound();
   res.json(rows[0]);
@@ -458,10 +460,12 @@ function sizeOnLine(line, { lines, sizes, productId, skus }) {
   if (sameSku(own).length === 1 && sameSku(lines).length === 1) return sameSku(own)[0];
   // One that moves here from another product. Copied lines leave it there.
   if (!sameSku(own).length && sameSku(sizes).length === 1 && skus.get(line.sku) === 1) return sameSku(sizes)[0];
-  // The one in that size and color, unless another line has its SKU.
-  const same = (a, b) => (a ?? '').trim() === (b ?? '').trim();
-  return own.find((s) => same(s.size, line.size) && same(s.color, line.color)
-    && (!line.sku || !s.sku || s.sku === line.sku || !lines.some(({ sku }) => sku === s.sku)));
+  // The one in that size and color, unless another line has its SKU. In another
+  // spelling ("xl" for "XL") it's the same one, unless a line spells it that way.
+  const free = own.filter((s) => !line.sku || !s.sku || s.sku === line.sku || !lines.some(({ sku }) => sku === s.sku));
+  const spelled = (s, like) => ['size', 'color'].every((name) => (s[name] ?? '').trim() === (like[name] ?? '').trim());
+  return free.find((s) => spelled(s, line))
+    ?? free.find((s) => sameName(s.size, line.size) && sameName(s.color, line.color) && !lines.some((other) => spelled(s, other)));
 }
 
 // Saves one product of the file with its sizes, or nothing of it. A column that
@@ -493,12 +497,12 @@ const importProduct = (slug, meta, lines, skus) => tx(async (client) => {
   const notUsed = [];
   for (const v of lines) {
     const known = sizeOnLine(v, { lines, sizes, productId: product.id, skus });
-    const size = {
+    const size = tidyVariant({
       product_id: product.id,
       sku: v.sku || known?.sku || null,
-      size: ('size' in v ? v.size : known?.size) || null,
-      color: ('color' in v ? v.color : known?.color) || null,
-    };
+      size: 'size' in v ? v.size : known?.size,
+      color: 'color' in v ? v.color : known?.color,
+    }, [...sizes.filter((s) => s !== known && s.product_id === product.id), ...lines.filter((line) => line !== v)]);
     if (!known) {
       const { rows: [added] } = await client.query(
         `INSERT INTO product_variants (product_id, sku, size, color, stock) VALUES ($1,$2,$3,$4,$5)

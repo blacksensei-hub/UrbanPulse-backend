@@ -250,6 +250,7 @@ The tests go through the real routes. Among them:
 - `admin-delete.test.js`: which products, sizes and codes can be deleted, and what the admin is told about the others
 - `admin-stock.test.js`: stock changed by an admin, in a form or an imported file, while customers go on buying
 - `product-import.test.js`: what a CSV of products changes, what it leaves alone, and which lines are refused
+- `shop-filters.test.js`: the sizes and colors the shop's filters offer, that they find them however they were typed, and the one spelling they get when a product is saved or imported
 - `abandoned-cart.test.js`: who gets the email about a bag left behind, and that checkout accepts the code in it
 - `back-in-stock.test.js`: who is told that a size is back when an unpaid order frees it, once, without a shopper waiting for it
 - `emails-after-answering.test.js`: the emails nobody waits for still go out when Vercel pauses the app, and which sign-ins get one
