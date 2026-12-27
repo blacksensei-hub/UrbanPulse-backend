@@ -7,9 +7,20 @@ import { requireFeature } from '../utils/settingsCache.js';
 import { alertLimiter } from '../utils/rateLimiter.js';
 import { isMissingTable } from '../utils/stockAlerts.js';
 import { ghanaPhone } from '../utils/phone.js';
+import { listColors, listSizes, sameName } from '../utils/sizeNames.js';
 
 const router = express.Router();
 router.use(releaseOverdueOrders);
+
+// The sizes and colours of the products in the shop, or of one category of them,
+// in every spelling they were saved in, the most used one first.
+const namesInShop = async (category) => (await query(
+  `SELECT pv.size, pv.color FROM product_variants pv JOIN products p ON p.id = pv.product_id
+    WHERE p.is_active = TRUE AND ($1::text IS NULL OR LOWER(p.category) = LOWER($1))
+    GROUP BY pv.size, pv.color
+    ORDER BY COUNT(*) DESC, pv.size, pv.color`,
+  [category ? String(category) : null]
+)).rows;
 
 // GET /api/products  — list with filter/sort/paginate
 router.get('/', asyncHandler(async (req, res) => {
@@ -27,16 +38,18 @@ router.get('/', asyncHandler(async (req, res) => {
   if (category) { params.push(category); where.push(`LOWER(category) = LOWER($${params.length})`); }
   if (minPrice) { params.push(Number(minPrice)); where.push(`price >= $${params.length}`); }
   if (maxPrice) { params.push(Number(maxPrice)); where.push(`price <= $${params.length}`); }
-  if (size) {
-    params.push(size);
-    where.push(`EXISTS (SELECT 1 FROM product_variants pv WHERE pv.product_id = products.id AND pv.size = $${params.length})`);
+  // One and the same variant has to be all of it: in blue, in XL and in stock.
+  // Its size and colour count however they're spelled.
+  const variant = [];
+  const inShop = size || color ? await namesInShop() : [];
+  for (const [column, wanted] of [['size', size], ['color', color]]) {
+    if (!wanted) continue;
+    params.push(inShop.map((names) => names[column]).filter((name) => sameName(name, wanted)));
+    variant.push(`pv.${column} = ANY($${params.length}::text[])`);
   }
-  if (color) {
-    params.push(color);
-    where.push(`EXISTS (SELECT 1 FROM product_variants pv WHERE pv.product_id = products.id AND pv.color = $${params.length})`);
-  }
-  if (inStock === 'true') {
-    where.push(`EXISTS (SELECT 1 FROM product_variants pv WHERE pv.product_id = products.id AND pv.stock > 0)`);
+  if (inStock === 'true') variant.push('pv.stock > 0');
+  if (variant.length) {
+    where.push(`EXISTS (SELECT 1 FROM product_variants pv WHERE pv.product_id = products.id AND ${variant.join(' AND ')})`);
   }
   const whereSql = where.length ? `WHERE ${where.join(' AND ')}` : '';
 
@@ -64,6 +77,12 @@ router.get('/', asyncHandler(async (req, res) => {
   );
 
   res.json({ items: rows, data: rows, page, limit, total, totalPages: Math.ceil(total / limit) });
+}));
+
+// GET /api/products/filters?category=  — the sizes and colours there are to choose from
+router.get('/filters', asyncHandler(async (req, res) => {
+  const inShop = await namesInShop(req.query.category);
+  res.json({ sizes: listSizes(inShop.map(({ size }) => size)), colors: listColors(inShop.map(({ color }) => color)) });
 }));
 
 // GET /api/products/suggest?q=
